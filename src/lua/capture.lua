@@ -5,6 +5,19 @@
 --   * 状态机由 C++ 每 200ms 驱动一次，本模块不注册定时器、不阻塞主线程。
 local function G(k) return rawget(_G, k) end
 -- 游戏的 store 大多是元表懒加载的，rawget 取不到时才走一次普通的 _G 访问。
+local cacheG = {}
+local function GGC(k)
+  local value = cacheG[k]
+  if value ~= nil then return value end
+  value = rawget(_G, k)
+  if value == nil then
+    local ok, lazy = pcall(function() return _G[k] end)
+    value = ok and lazy or nil
+  end
+  if value ~= nil then cacheG[k] = value end
+  return value
+end
+
 local function GG(k)
   local value = rawget(_G, k)
   if value ~= nil then return value end
@@ -93,6 +106,32 @@ local function bigWorld() return CS.Lens.Gameplay.Modules.BigWorld end
 local function entityManager() return bigWorld().EntityManager end
 local function catchManager() return world().PetCatchManagerMgr end
 
+local function playerManager()
+  for _, getter in ipairs({
+    function() return world().PlayerManager end,
+    function() return world().PlayerMgr end,
+    function() return world().PlayerManagerMgr end,
+    function() return world().WorldManager and world().WorldManager.PlayerManager end,
+    function() return GG("L_PlayerManager") end,
+    function() return CS.Lens.Gameplay.Modules.Azur.AzurWorld.PlayerManager end,
+    function() return CS.Lens.Gameplay.Modules.Azur.AzurWorld.PlayerManager.Inst end,
+  }) do
+    local ok, pm = pcall(getter)
+    if ok and pm ~= nil then return pm end
+  end
+  return nil
+end
+
+-- C# 字典（xLua）：先按索引器取，再退回 get_Item
+local function dictGet(dict, key)
+  if not dict then return nil end
+  local value
+  pcall(function() value = dict[key] end)
+  if value == nil then pcall(function() value = dict:get_Item(key) end) end
+  if value == nil then pcall(function() value = dict[tostring(key)] end) end
+  return value
+end
+
 -- 不同客户端 CanMonsterBeCatch 的参数个数不同（1 参 / 2 参 / 3 参），
 -- 这里逐个尝试，任何一个返回布尔就采用。
 local function tryCatchable(handle, hero)
@@ -171,6 +210,21 @@ local function monsterName(d)
     return row and tpl:getName(row)
   end, "monster_template")
   return name or "", source or "unknown", name ~= nil
+end
+
+-- 特殊个体判定：闪光(IsFlash) / 异色(ColorfulId) / 特殊值(SpecialValue)
+local function specialKind(d)
+  local flash, colorful, specialValue
+  pcall(function() flash = d.IsFlash end)
+  if flash == nil then pcall(function() flash = d:get_IsFlash() end) end
+  pcall(function() colorful = d.ColorfulId end)
+  if colorful == nil then pcall(function() colorful = d:get_ColorfulId() end) end
+  pcall(function() specialValue = d.SpecialValue end)
+  if specialValue == nil then pcall(function() specialValue = d:get_SpecialValue() end) end
+  if flash == true or (tonumber(flash) or 0) > 0 then return "闪光" end
+  if (tonumber(colorful) or 0) > 0 then return "异色" end
+  if (tonumber(specialValue) or 0) > 0 then return "星彩" end
+  return nil
 end
 
 local function isMonsterData(d)
@@ -258,6 +312,23 @@ local function infoCount(info)
 end
 
 
+-- 图鉴条目：petCatalog[petId] = {obtainCount, reportRewardTimes, lv, exp, rewardedLv, colors, tasks}
+local function catalogEntry(petId)
+  if not petId or petId <= 0 then return nil end
+  local store = GG("L_CatalogStore")
+  if not store then return nil end
+  local data
+  pcall(function() data = store.data end)
+  if data == nil then pcall(function() data = store:getData() end) end
+  local catalog
+  pcall(function() catalog = data and data.petCatalog end)
+  if not catalog then return nil end
+  local entry
+  pcall(function() entry = catalog[petId] end)
+  if entry == nil then pcall(function() entry = catalog[tostring(petId)] end) end
+  return entry
+end
+
 -- 图鉴计数：L_CatalogStore 是懒加载 store，data 可能是属性/方法/不同键名，
 -- 这里逐层尝试，命中即返回（探测里见过 data.petCatalogMap[500097]=3）。
 local function catalogMapCount(petId)
@@ -337,10 +408,30 @@ local function dexCount(petId, handle)
   if cached and t < cached.at then return cached.value, cached.source end
   local value, source
   if petId and petId > 0 then
-    value, source = catalogMapCount(petId)
+    -- 真实的「已捕捉次数」在 petCatalog[petId].obtainCount（实测 7），
+    -- reportRewardTimes 是已领奖次数，lv 是图鉴等级，三者不能混用。
+    -- 与 KiboProbe 同源：PlayerManager.m_PetHandBookInfoDic[petId]
+    do
+      local pm = playerManager()
+      local dict
+      if pm then pcall(function() dict = pm.m_PetHandBookInfoDic end) end
+      local info = dict and dictGet(dict, petId)
+      if info then
+        local obtain = tonumber(info.obtainCount)
+        if obtain then value, source = obtain, "PetHandBookInfoDic" end
+      end
+    end
+    local entry = catalogEntry(petId)
+    if entry then
+      local obtain = tonumber(entry.obtainCount)
+      if not obtain then pcall(function() obtain = tonumber(entry.obtain_count) end) end
+      if obtain then
+        value, source = obtain, "petCatalog.obtainCount"
+      end
+    end
     if not value then value, source = luaStoreInfo(petId) end
     if value then
-      if key then S.dexCache = S.dexCache or {}; S.dexCache[key] = {value = value, at = t + 10, source = source} end
+      if key then S.dexCache = S.dexCache or {}; S.dexCache[key] = {value = value, at = t + 300, source = source} end
       return value, source
     end
     local store = storeApi()
@@ -365,7 +456,7 @@ local function dexCount(petId, handle)
   end
   if key and value ~= nil then
     S.dexCache = S.dexCache or {}
-    S.dexCache[key] = {value = value, at = t + 10, source = source}
+    S.dexCache[key] = {value = value, at = t + 300, source = source}
   end
   return value, source or "unknown"
 end
@@ -382,12 +473,23 @@ local function rowFromHandle(handle, origin, trusted)
   if not p then return nil end
   local pos = {x = tonumber(p.x) or 0, y = tonumber(p.y) or 0, z = tonumber(p.z) or 0}
   local name, source, known = monsterName(d)
+  -- 属性只查一次：同一实体 30 秒内复用（闪光/BOSS/可捕捉都是实体自身的属性，
+  -- 不会每帧变化；换图或实体重载后由 world 变化统一清空）。
+  S.flagsCache = S.flagsCache or {}
+  local flags = S.flagsCache[id]
+  local tNow = now()
+  local special, catchable, boss
+  if flags and (tNow - flags.at) < 30 then
+    special, catchable, boss = flags.special, flags.catchable, flags.boss
+  else
+    special = specialKind(d)
+    catchable = tryCatchable(handle, entityManager().ControllingHeroEntity)
+    boss = isBossData(d)
+    S.flagsCache[id] = {special = special, catchable = catchable, boss = boss, at = tNow}
+  end
   local petId = resolvePetId(d)
-  local catchable = tryCatchable(handle, entityManager().ControllingHeroEntity)
-  local boss = isBossData(d)
   -- 只有可捕捉（或需要打残的 BOSS）才查图鉴次数，避免每轮对全部实体做反射。
-  local count, countSource
-  if catchable or boss then count, countSource = dexCount(petId, handle) end
+  local count, countSource   -- 图鉴延后到 scanNear 里只对最近几个补查
   local hp, totalHp = 0, 0
   pcall(function()
     local ap = d.aliveProperty
@@ -402,6 +504,7 @@ local function rowFromHandle(handle, origin, trusted)
     name_source = source,
     pet_id = petId,
     boss = boss,
+    special = special,
     catchable = catchable,
     dex = count,
     dex_source = countSource,
@@ -413,6 +516,12 @@ local function rowFromHandle(handle, origin, trusted)
 end
 
 local function scanNear(radius)
+  S.scanCache = S.scanCache or {}
+  local cached = S.scanCache
+  local t0 = now()
+  if cached.at and (t0 - cached.at) < 2 and (cached.radius or 0) >= radius then
+    return cached.rows, nil
+  end
   local origin = playerPosition()
   if not origin then return {}, "尚未进入大世界" end
   local em = entityManager()
@@ -422,18 +531,47 @@ local function scanNear(radius)
   if list then trusted = true else pcall(function() list = em.GetAllEntities() end) end
   if not list then return {}, "实体表不可用" end
   local count = tonumber(list.Count) or 0
+  if count > 60 then count = 60 end   -- 只扫最近的 60 个句柄，降低跨语言调用开销
   local rows = {}
+  local budget = 20   -- 每轮最多构建 24 个候选，避免托管调用把主线程拖死
   for i = 0, count - 1 do
     pcall(function()
-      local row = rowFromHandle(list[i], origin, trusted)
-      if row then
-        row.distance = distance(origin, row)
-        if row.distance <= radius then rows[#rows + 1] = row end
+      -- 先做便宜的坐标距离过滤，再进入昂贵的字段反射（闪光/BOSS/可捕捉/图鉴）
+      local near = false
+      pcall(function()
+        local e, d = entityOf(list[i])
+        if e and d then
+          local p = d:GetPosition()
+          if p then
+            local pos = {x = tonumber(p.x) or 0, y = tonumber(p.y) or 0, z = tonumber(p.z) or 0}
+            near = distance(origin, pos) <= radius
+          end
+        end
+      end)
+      if near and budget > 0 then
+        budget = budget - 1
+        local row = rowFromHandle(list[i], origin, trusted)
+        if row and row.distance <= radius then rows[#rows + 1] = row end
       end
     end)
   end
   table.sort(rows, function(a, b) return a.distance < b.distance end)
   while #rows > 80 do table.remove(rows) end
+  -- 图鉴次数：最近 10 个无条件查询；更远的只有在“搜索/到达半径”内才查，
+  -- 其余留空（列表显示 ?），避免对整屏实体做托管查询。
+  local radiusLimit = S.radius or 30
+  for index, row in ipairs(rows) do
+    if index > 10 and (row.distance or 0) > radiusLimit then
+      row.dex, row.dex_source = nil, "trimmed"
+    elseif row.dex == nil and row.pet_id and row.pet_id > 0 then
+      local handle
+      pcall(function() handle = entityManager().GetEntity(row.entity_id) end)
+      row.dex, row.dex_source = dexCount(row.pet_id, handle)
+    end
+  end
+  S.scanCache.at = t0
+  S.scanCache.radius = radius
+  S.scanCache.rows = rows
   return rows, nil
 end
 
@@ -486,7 +624,7 @@ local function pointKey(row)
 end
 
 -- 最近且未访问的点位；wanted 为空表示任意奇波。
-local function pickPoint(wanted, origin)
+local function pickPoint(wanted, origin, minDistance)
   local liveBest, liveDistance
   local staticBest, staticDistance
   local liveCount, staticCount = 0, 0
@@ -500,6 +638,7 @@ local function pickPoint(wanted, origin)
       end
       if match then
         row.distance = distance(origin, row)
+        if minDistance and row.distance < minDistance then match = false end
         local isLive = (row.source == "live_entity") or (tonumber(row.object_id) or 0) < 0
         if isLive then
           liveCount = liveCount + 1
@@ -609,6 +748,27 @@ local function hpPercent(d, MFU)
   return hp / total * 100, hp, total
 end
 
+-- 把表/对象的前若干个字段拼成 k=v,k=v（用于探测真实字段名）
+local function dumpFields(value, limit)
+  local parts = {}
+  if value == nil then return "nil" end
+  pcall(function()
+    for key, field in pairs(value) do
+      if #parts >= (limit or 12) then break end
+      local ok, text = pcall(tostring, field)
+      parts[#parts + 1] = tostring(key) .. "=" .. (ok and text or "?")
+    end
+  end)
+  if #parts == 0 then
+    -- 用户数据对象：按常见字段名试读
+    for _, name in ipairs({"lv", "level", "obtainCount", "obtain_count", "catchTimes", "count", "num", "exp", "reportRewardTimes", "surveyCount"}) do
+      local ok, v = pcall(function() return value[name] end)
+      if ok and v ~= nil then parts[#parts + 1] = name .. "=" .. tostring(v) end
+    end
+  end
+  return #parts > 0 and table.concat(parts, ",") or "empty"
+end
+
 -- LangString / 普通字符串统一转文本
 local function langText(value)
   if value == nil then return nil end
@@ -634,6 +794,21 @@ local function itemName(id)
   end)
   if not name then
     pcall(function()
+      local t = CS.Azur.Gameplay.Table
+      for _, tableName in ipairs({"TDItemTable", "TDItem", "TDBagItemTable", "TDItemConfigTable"}) do
+        local cls = t and t[tableName]
+        if cls and cls.GetData then
+          local row = cls.GetData(id, false)
+          if row then
+            local candidate = langText(row.name)
+            if candidate then name = candidate; break end
+          end
+        end
+      end
+    end)
+  end
+  if not name then
+    pcall(function()
       local game = GG("L_GameTpl")
       if not game then return end
       local tpl = game.getItemTpl and game:getItemTpl() or nil
@@ -657,7 +832,7 @@ local function itemName(id)
   return name
 end
 
--- 清点背包里的星结球：先读背包容器，退化到按已知 ID 区间逐个查询。
+-- 清点背包里的星结卡：先读背包容器，退化到按已知 ID 区间逐个查询。
 local function pushBall(list, id, count)
   id, count = tonumber(id) or 0, tonumber(count) or 0
   if id <= 0 or count <= 0 then return end
@@ -704,19 +879,34 @@ local function ballInventory()
   return list
 end
 
--- 选球：手动指定 > 游戏当前选中 > 注册表里上次使用的球
+-- 捕捉成功率：不同客户端方法名不同，逐个尝试；返回百分比或 nil
+
+-- 选卡：手动指定 > 游戏当前选中 > 注册表里上次使用的卡
+local function ballAllowed(id)
+  if S.allowAllBalls then return true end
+  return (S.allowBalls and S.allowBalls[id]) == true
+end
+
+-- 选卡顺序：手动（且被允许）→ 游戏当前（且被允许）→ 允许列表里数量最多的 → 注册表兜底
 local function pickBall()
   local override = tonumber(S.ballOverride) or 0
-  if override > 0 then return override, "manual" end
+  if override > 0 and ballAllowed(override) then return override, "manual" end
   local mgr = catchManager()
   if mgr then
     local current = 0
     pcall(function() current = tonumber(mgr:GetCurrentCatchBallId()) or 0 end)
-    if current > 0 then return current, "current" end
+    if current > 0 and ballAllowed(current) then return current, "current" end
   end
+  local best, bestCount
+  for _, row in ipairs(ballInventory()) do
+    if ballAllowed(row.id) then
+      if not bestCount or row.count > bestCount then best, bestCount = row.id, row.count end
+    end
+  end
+  if best then return best, "allowed" end
   local fallback = tonumber(S.ballFallback) or 0
-  if fallback > 0 then return fallback, "registry" end
-  return 0, "none"
+  if fallback > 0 and ballAllowed(fallback) then return fallback, "registry" end
+  return 0, "blocked"
 end
 
 -- 捕捉协议（申请卡 → 提交捕获 → 确认结算，失败退卡） -------------------
@@ -748,6 +938,12 @@ local function protoIds()
   return ids
 end
 
+local function handleOf(row)
+  if not row or not row.entity_id then return nil end
+  local ok, h = pcall(function() return entityManager().GetEntity(row.entity_id) end)
+  return ok and h or nil
+end
+
 local function beginCapture(row, waitSeconds)
   local cap = captureState()
   if cap.stage ~= "idle" and cap.stage ~= "done" and cap.stage ~= "failed" then
@@ -762,7 +958,12 @@ local function beginCapture(row, waitSeconds)
   local mgr = catchManager()
   if not mgr then return false, "星结管理器不可用" end
   local ball, ballSource = pickBall()
-  if not ball or ball <= 0 then return false, "未取到星结道具 ID（可在捕捉页手动填写道具 ID）" end
+  if not ball or ball <= 0 then
+    if S.allowAllBalls == false then
+      return false, "没有可用的星结卡（允许列表里数量都是 0，或手动卡不在允许列表）"
+    end
+    return false, "未取到星结卡 ID（可在捕捉页手动填写卡 ID）"
+  end
   cap.ball_source = ballSource
   local bag = world().BagMgr
   if bag then
@@ -791,6 +992,9 @@ local function beginCapture(row, waitSeconds)
 
   S.stats = S.stats or {attempt = 0, ok = 0, fail = 0, last = ""}
   S.stats.attempt = (S.stats.attempt or 0) + 1
+  local freshBefore = dexCount(tonumber(row.pet_id) or 0, handleOf(row))
+  cap.dex_before = freshBefore or tonumber(row.dex) or 0
+  cap.ball_name = itemName(ball)
   cap.stage = "card"
   cap.uuid = uuid
   cap.ball = ball
@@ -847,13 +1051,47 @@ local function beginCapture(row, waitSeconds)
               return
             end
             cap.stage = "done"
+            if not success then
+              S.history = S.history or {}
+              table.insert(S.history, 1, {
+                t = os and os.date and os.date("%H:%M:%S") or "--:--:--",
+                name = tostring(row and row.name or cap.uuid),
+                before = cap.dex_before or 0,
+                after = cap.dex_before or 0,
+                ok = false,
+                ball = cap.ball or 0,
+                ballName = cap.ball_name or "",
+              })
+              while #S.history > 50 do table.remove(S.history) end
+            end
             if success then
               local caughtName = tostring(row and row.name or cap.uuid)
+              S.dexCache = {}
+              local before = tonumber(cap.dex_before) or 0
+              local after = before + 1
+              local petId = cap.row and tonumber(cap.row.pet_id) or 0
+              if petId and petId > 0 then
+                local counted = dexCount(petId, nil)
+                -- 服务器的图鉴同步可能晚于结算包，读数还是旧值时至少按 +1 记，
+                -- 避免历史里出现“3→3”。
+                if counted then after = math.max(counted, before + 1) end
+              end
               S.history = S.history or {}
-              table.insert(S.history, 1, string.format("%s %s（球 %s）",
-                os and os.date and os.date("%H:%M:%S") or "--:--:--",
-                caughtName, (itemName(cap.ball) ~= "" and itemName(cap.ball) or tostring(cap.ball or "?"))))
-              while #S.history > 20 do table.remove(S.history) end
+              local record = {
+                t = os and os.date and os.date("%H:%M:%S") or "--:--:--",
+                name = caughtName,
+                before = before,
+                after = after,
+                ok = true,
+                ball = cap.ball or 0,
+                ballName = cap.ball_name or "",
+              }
+              table.insert(S.history, 1, record)
+              while #S.history > 50 do table.remove(S.history) end
+              -- 捕捉后立即强制重读图鉴（必要时 1 秒后重试，最多 5 次）
+              if petId and petId > 0 then
+                S.dexReflow = {petId = petId, row = record, before = before, tries = 0, at = now() + 1}
+              end
               note("星结成功：" .. caughtName)
             else
               cap.error = "服务器返回星结未成功：" .. tostring(row.name or row.uuid)
@@ -896,16 +1134,41 @@ local function targetKey(row)
 end
 
 -- 返回 row, err, detail。detail 说明“为什么一个都没选出来”，便于界面直接显示。
+-- 特殊个体优先：在大范围（默认 150m）内找闪光/异色/星彩，跳过已访问与 BOSS
+local function pickSpecial(radius)
+  local limit = math.max(radius, 150)
+  local rows = scanNear(limit)
+  local best, bestDistance
+  for _, row in ipairs(rows) do
+    local key = row.uuid and ("e" .. tostring(row.uuid)) or nil
+    if row.special and not (key and S.visited[key]) and not (row.boss and S.skipBoss) then
+      if not bestDistance or (row.distance or 0) < bestDistance then best, bestDistance = row, row.distance or 0 end
+    end
+  end
+  return best
+end
+
 local function pickNear(radius, dexLimit, allowUnknown, weakenBoss)
   local rows, err = scanNear(radius)
   if err then return nil, err end
   local origin = playerPosition()
   local t = now()
   local cooled, full, blocked, airborne = 0, 0, 0, 0
+  local specialBest, specialDistance
   local originY = origin and origin.y or 0
   for _, row in ipairs(rows) do
+    local entityKey = row.uuid and ("e" .. tostring(row.uuid)) or nil
     local untilTime = S.cooldown[row.uuid]
-    if S.skipAir and math.abs((row.y or originY) - originY) > 12 then
+    if entityKey and S.visited[entityKey] then
+      blocked = blocked + 1
+    elseif row.boss and S.skipBoss then
+      blocked = blocked + 1
+    elseif row.special then
+      -- 特殊个体无视图鉴上限，且优先级最高
+      if not specialDistance or (row.distance or 0) < specialDistance then
+        specialBest, specialDistance = row, row.distance or 0
+      end
+    elseif S.skipAir and math.abs((row.y or originY) - originY) > 12 then
       airborne = airborne + 1
     elseif untilTime and t < untilTime then
       cooled = cooled + 1
@@ -915,11 +1178,12 @@ local function pickNear(radius, dexLimit, allowUnknown, weakenBoss)
     else
       local dex = row.dex
       local done = false
-      if dex ~= nil then done = dex >= dexLimit end
+      if dex ~= nil and not S.ignoreDex then done = dex >= dexLimit end
       if dex == nil and not allowUnknown then done = true end
       if done then full = full + 1 else return row, nil, nil end
     end
   end
+  if specialBest then return specialBest end
   if #rows == 0 then return nil, nil, "半径内没有奇波" end
   return nil, nil, string.format("附近 %d 只：冷却 %d · 图鉴已满 %d · 不可捕捉 %d · 空中 %d",
     #rows, cooled, full, blocked, airborne)
@@ -942,10 +1206,12 @@ local function pickSpawn(targets, origin)
   return nil, nil, rows
 end
 
-function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown, arrived, targets, points, ballFallback, ballOverride, world, tpDelay, capDelay, skipAir)
+local installToastFilter
+
+function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown, arrived, targets, points, ballFallback, ballOverride, world, tpDelay, capDelay, skipAir, ballList, skipBoss, pointOnce)
   local okAll, ret = pcall(function()
     radius = bounded(radius, 25, 1, 120)
-    dexLimit = bounded(dexLimit, 5, 1, 50)
+    dexLimit = 5   -- 固定 5：图鉴未满模式每物种抓 5 只；指定全图不受限制
     waitSeconds = bounded(waitSeconds, 12, 1, 30)
     weaken = flag(weaken)
     hpPct = bounded(hpPct, 15, 5, 60)
@@ -962,16 +1228,34 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
       if #item > 0 then nameList[#nameList + 1] = item end
     end
     S.wanted = nameList
+    S.ignoreDex = (mode == "map")   -- 指定全图：用户显式指定的目标不受图鉴上限限制
     S.points = parsePoints(points)
     S.ballFallback = tonumber(ballFallback) or 0
     S.ballOverride = tonumber(ballOverride) or 0
     S.tpDelay = bounded(tpDelay, 1.5, 0, 15)
     S.capDelay = bounded(capDelay, 3, 0, 60)
     S.skipAir = flag(skipAir)
+    S.skipBoss = skipBoss == nil or flag(skipBoss)
+    S.radius = radius
+    -- 指定全图模式不受“图鉴次数上限”约束（用户点名要抓的就必须抓）
+    S.ignoreDex = (mode == "map")
+    S.pointOnce = pointOnce == nil or flag(pointOnce)
+    if not S.toastFiltered then installToastFilter() end
+    S.allowBalls = {}
+    local anyAllowed = false
+    for token in tostring(ballList or ""):gmatch("[^,%s]+") do
+      local id = tonumber(token)
+      if id and id > 0 then S.allowBalls[id] = true; anyAllowed = true end
+    end
+    S.allowAllBalls = not anyAllowed
     local worldNow = tonumber(world) or 0
     if worldNow > 0 and S.world and S.world ~= worldNow then
       -- 换图：上一张图的 visited 不能沿用到新图。
       S.visited = {}
+      S.flagsCache = {}
+      S.dexCache = {}
+      S.scanCache = {}
+      S.snapCache = {}
       S.target = nil
       S.phase = "idle"
       S.arrived_at = nil
@@ -1007,6 +1291,10 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
       S.stats = S.stats or {attempt = 0, ok = 0, fail = 0, last = ""}
       if success then
         S.stats.ok = (S.stats.ok or 0) + 1
+        if cap.row and cap.row.special then
+          S.specialStats = S.specialStats or {}
+          S.specialStats[cap.row.special] = (S.specialStats[cap.row.special] or 0) + 1
+        end
         return "idle|星结成功"
       end
       S.stats.fail = (S.stats.fail or 0) + 1
@@ -1023,9 +1311,27 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
     if not md then return "idle|等待玩家实体" end
 
     -- 到达后实体 id 可能已变化：丢弃旧目标重新选择。
+    if S.dexReflow and now() >= S.dexReflow.at then
+      local petId = S.dexReflow.petId
+      S.dexCache = S.dexCache or {}
+      S.dexCache["p" .. tostring(petId)] = nil
+      local value = dexCount(petId, nil)
+      if value and value > (S.dexReflow.before or 0) then
+        if S.dexReflow.row then S.dexReflow.row.after = value end
+        S.dexReflow = nil
+      else
+        S.dexReflow.tries = (S.dexReflow.tries or 0) + 1
+        if S.dexReflow.tries >= 5 then
+          S.dexReflow = nil
+        else
+          S.dexReflow.at = now() + 1
+        end
+      end
+    end
     if arrived then
       -- 传送结束（成功或超时）都把这个点位记为已访问，避免在同一处反复传送。
-      if S.target and S.target.object_id then S.visited[pointKey(S.target)] = true end
+      if S.target and S.target.object_id and S.pointOnce ~= false then S.visited[pointKey(S.target)] = true end
+      if S.target and S.target.uuid then S.visited["e" .. tostring(S.target.uuid)] = true end
       S.target = nil
       S.phase = "idle"
       S.weakenHits = 0
@@ -1080,21 +1386,57 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
       local row
       if mode == "map" then
         if #nameList == 0 then return "idle|请先选择要捕捉的奇波名称" end
-        row = pickPoint(nameList, origin)
+        -- 指定全图只抓“你点名的”奇波：先在同名活体里挑（特殊个体优先 → 未满优先 → 最近），
+        -- 不再把未选中的奇波当目标。
+        local function matchesWanted(candidate)
+          if not candidate.name then return false end
+          for _, want in ipairs(nameList) do
+            if candidate.name:find(want, 1, true) then return true end
+          end
+          return false
+        end
+        local namedRows = {}
+        for _, candidate in ipairs(scanNear(math.max(radius, 120))) do
+          local key = candidate.uuid and ("e" .. tostring(candidate.uuid)) or nil
+          if matchesWanted(candidate) and not (key and S.visited[key]) and not (candidate.boss and S.skipBoss) then
+            namedRows[#namedRows + 1] = candidate
+          end
+        end
+        for _, candidate in ipairs(namedRows) do
+          if candidate.special and (not row or (candidate.distance or 0) < (row.distance or 0)) then row = candidate end
+        end
+        if not row then
+          for _, candidate in ipairs(namedRows) do
+            local open = candidate.dex == nil or candidate.dex < 5
+            if open and (not row or (candidate.distance or 0) < (row.distance or 0)) then row = candidate end
+          end
+        end
+        if not row and namedRows[1] then row = namedRows[1] end
+        if not row then row = pickPoint(nameList, origin) end
+        if not row then
+          -- 还没有同名点位：退到“任意未访问点位”，全图挨个瞬移过去找
+          row = pickPoint({}, origin)
+        end
         if not row then
           if #(S.points or {}) > 0 and now() >= (S.rescan_at or 0) then
             S.visited = {}
             S.rescan_at = now() + 5
             return string.format("rescan|目标点位已走完（上一轮 %d 个），重新扫描全图", #(S.points or {}))
           end
-          return string.format("idle|全图没有待处理的奇波点位（点位 %d 个）", #(S.points or {}))
+          return string.format("idle|全图点位都走过了（%d 个），重新扫描中", #(S.points or {}))
         end
       else
-        local live, err, detail = pickNear(radius, dexLimit, allowUnknown, weaken)
+        local live, err, detail = pickSpecial(radius) ~= nil and pickSpecial(radius) or pickNear(radius, dexLimit, allowUnknown, weaken)
         if err then return "ERR|" .. clean(err) end
+        if not live and mode == "dex" then
+          -- 半径内没有未满的：先扩一圈（最多 2 倍半径）找，避免为了远处的点位放弃眼前的目标
+          live = pickNear(math.min(radius * 2, 120), dexLimit, allowUnknown, weaken)
+        end
         row = live
         if not row then
-          row = pickPoint({}, origin)
+          -- 半径内没有可抓的（包括图鉴已满），就退到全图最近的未访问点位，
+          -- 不再因为“25m 内没有”而停在原地。
+          row = pickPoint({}, origin, radius)
           if not row then
             phaseReset()
             -- 一轮点位已经全部访问过：清空 visited 并请求重新扫描，形成
@@ -1140,7 +1482,8 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
         end
       end
       if not row.uuid or row.object_id then
-      local rows = scanNear(radius + 40)
+      -- 静态刷新点是一整片区域，落地后用更大的半径找实体；活体点位不需要。
+      local rows = scanNear(math.max(radius + 40, 120))
       local match
       if #nameList > 0 then
         for _, candidate in ipairs(rows) do
@@ -1153,12 +1496,12 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
         end
       else
         for _, candidate in ipairs(rows) do
-          local full = candidate.dex ~= nil and candidate.dex >= dexLimit
+          local full = (not S.ignoreDex) and candidate.dex ~= nil and candidate.dex >= dexLimit
           if not full and (candidate.catchable or not candidate.boss) then match = candidate; break end
         end
         if not match then
           for _, candidate in ipairs(rows) do
-            local full = candidate.dex ~= nil and candidate.dex >= dexLimit
+            local full = (not S.ignoreDex) and candidate.dex ~= nil and candidate.dex >= dexLimit
             if not full and candidate.boss and weaken then match = candidate; break end
           end
         end
@@ -1198,16 +1541,29 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
     local current = rowFromHandle(h, origin)
     if current then S.target = current end
 
+    if not S.ignoreDex and not S.target.special and S.target.pet_id and S.target.pet_id > 0 then
+      local fresh = dexCount(S.target.pet_id, handleOf(S.target))
+      if fresh and fresh >= dexLimit then
+        S.visited[pointKey(S.target)] = true
+        S.target = nil
+        S.phase = "idle"
+        return string.format("idle|图鉴已满（%d/%d），跳过", fresh, dexLimit)
+      end
+    end
     if now() < (S.capture_after or 0) then
       return string.format("busy|等待捕捉间隔 %.1fs", S.capture_after - now())
     end
     local okBegin, beginErr = beginCapture(S.target, waitSeconds)
     if not okBegin then
-      if S.target.uuid then S.cooldown[S.target.uuid] = now() + 8 end
+      if S.target.uuid then
+        S.cooldown[S.target.uuid] = now() + 8
+        S.visited["e" .. tostring(S.target.uuid)] = true
+      end
       S.target = nil
       S.phase = "idle"
       return "ERR|" .. clean(beginErr)
     end
+    if S.target.uuid then S.visited["e" .. tostring(S.target.uuid)] = true end
     return "busy|提交星结：" .. tostring(S.target.name or "")
   end)
   if okAll then return ret end
@@ -1219,18 +1575,43 @@ function S.snapshot()
     local origin = playerPosition()
     local rows = {}
     local err
-    if origin then rows, err = scanNear(60) end
+    if origin then
+      -- 界面快照每 300ms 取一次，没必要每次都真扫实体；缓存 2 秒。
+      S.snapCache = S.snapCache or {}
+      local t = now()
+      if S.snapCache.at and (t - S.snapCache.at) < 2 and S.snapCache.rows then
+        rows, err = S.snapCache.rows, nil
+      else
+        rows, err = scanNear(60)
+        S.snapCache.at = t
+        S.snapCache.rows = rows
+      end
+    end
     local near = {}
     for i, row in ipairs(rows) do
       if i > 40 then break end
       near[#near + 1] = string.format(
-        '{"name":%s,"uuid":%s,"entityId":%d,"petId":%d,"dist":%.1f,"dex":%s,"dexSrc":%s,"boss":%s,"catchable":%s,"hp":%.0f,"totalHp":%.0f}',
+        '{"name":%s,"uuid":%s,"entityId":%d,"petId":%d,"dist":%.1f,"dex":%s,"dexSrc":%s,"boss":%s,"catchable":%s,"hp":%.0f,"totalHp":%.0f,"visited":%s}',
         jsonString(row.name), jsonString(row.uuid), row.entity_id or 0, row.pet_id or 0, row.distance or 0,
         row.dex ~= nil and tostring(row.dex) or "null",
         jsonString(row.dex_source or ""),
         row.boss and "true" or "false",
         row.catchable and "true" or "false",
-        row.hp or 0, row.total_hp or 0)
+        row.hp or 0, row.total_hp or 0, (row.uuid and S.visited["e" .. tostring(row.uuid)]) and "true" or "false")
+    end
+    local pointRows = {}
+    if origin then
+      local sorted = {}
+      for _, point in ipairs(S.points or {}) do sorted[#sorted + 1] = point end
+      table.sort(sorted, function(a, b) return distance(origin, a) < distance(origin, b) end)
+      for index, point in ipairs(sorted) do
+        if index > 30 then break end
+        pointRows[#pointRows + 1] = string.format(
+          '{"name":%s,"dist":%.1f,"visited":%s,"id":%d}',
+          jsonString(point.name or ""), distance(origin, point),
+          S.visited[pointKey(point)] and "true" or "false",
+          tonumber(point.object_id) or 0)
+      end
     end
     local ballRows = {}
     for i, row in ipairs(ballInventory()) do
@@ -1239,22 +1620,32 @@ function S.snapshot()
     end
     local targetJson = "null"
     if S.target then
-      targetJson = string.format('{"name":%s,"dex":%s,"dexSrc":%s}',
-        jsonString(S.target.name or ""),
+      local kind = (S.target.uuid and not S.target.object_id) and "creature" or "point"
+      targetJson = string.format('{"name":%s,"kind":%s,"dex":%s,"dexSrc":%s}',
+        jsonString(S.target.name or ""), jsonString(kind),
         S.target.dex ~= nil and tostring(S.target.dex) or "null",
         jsonString(S.target.dex_source or ""))
     end
     local history = {}
-    for i, line in ipairs(S.history or {}) do
-      if i > 10 then break end
-      history[#history + 1] = jsonString(line)
+    for i, item in ipairs(S.history or {}) do
+      if i > 50 then break end
+      if type(item) == "table" then
+        history[#history + 1] = string.format(
+          '{"t":%s,"name":%s,"before":%d,"after":%d,"ok":%s,"ball":%d,"ballName":%s}',
+          jsonString(item.t or ""), jsonString(item.name or ""),
+          tonumber(item.before) or 0, tonumber(item.after) or 0,
+          item.ok and "true" or "false", tonumber(item.ball) or 0,
+          jsonString(item.ballName or ""))
+      else
+        history[#history + 1] = jsonString(tostring(item))
+      end
     end
     local wanted = {}
     for _, name in ipairs(S.wanted or {}) do wanted[#wanted + 1] = jsonString(name) end
     local logs = {}
     for _, line in ipairs(S.log or {}) do logs[#logs + 1] = jsonString(line) end
     local cap = captureState()
-    -- 未在捕捉时也去读一次当前星结道具，界面才能确认“球选没选”。
+    -- 未在捕捉时也去读一次当前星结卡，界面才能确认“卡选没选”。
     local ball, ballSource = pickBall()
     local ballCount = 0
     if ball > 0 then
@@ -1262,15 +1653,22 @@ function S.snapshot()
       if bag then pcall(function() ballCount = tonumber(bag:getItemNumByItemId(ball)) or 0 end) end
     end
     return string.format(
-      '{"ready":true,"phase":%s,"mode":%s,"ball":%d,"ballCount":%d,"ballSource":%s,"balls":[%s],"target":%s,"history":[%s],"stats":{"attempt":%d,"ok":%d,"fail":%d,"last":%s},"capStage":%s,"capError":%s,"scanError":%s,"targets":[%s],"near":[%s],"log":[%s]}',
+      '{"ready":true,"phase":%s,"mode":%s,"ball":%d,"ballCount":%d,"ballSource":%s,"balls":[%s],"target":%s,"history":[%s],"stats":{"attempt":%d,"ok":%d,"fail":%d,"last":%s},"special":%s,"probe":%s,"capStage":%s,"capError":%s,"scanError":%s,"targets":[%s],"near":[%s],"pointList":[%s],"log":[%s]}',
       jsonString(S.phase or "idle"), jsonString(S.mode or "near"),
       ball, ballCount, jsonString(ballSource or ""),
       table.concat(ballRows, ","), targetJson, table.concat(history, ","),
       tonumber(S.stats and S.stats.attempt) or 0, tonumber(S.stats and S.stats.ok) or 0,
       tonumber(S.stats and S.stats.fail) or 0, jsonString((S.stats and S.stats.last) or ""),
+      jsonString((function()
+        local parts = {}
+        for kind, count in pairs(S.specialStats or {}) do parts[#parts + 1] = string.format("%s %d", kind, count) end
+        table.sort(parts)
+        return table.concat(parts, " · ")
+      end)()),
+      jsonString(S.probeText or ""),
       jsonString(cap.stage or "idle"), jsonString(cap.error or ""),
       jsonString(err or ""),
-      table.concat(wanted, ","), table.concat(near, ","), table.concat(logs, ","))
+      table.concat(wanted, ","), table.concat(near, ","), table.concat(pointRows, ","), table.concat(logs, ","))
   end)
   if okAll then return ret end
   return '{"ready":false,"error":' .. jsonString(tostring(ret)) .. '}'
@@ -1279,123 +1677,276 @@ end
 -- 一键探测：把图鉴/背包相关对象是否存在写进日志，便于排查“图鉴未知”
 function S.probe()
   local okAll, ret = pcall(function()
-    local lines = {}
-    for _, name in ipairs({"L_CatalogStore", "L_PetHandbookStore", "L_PetStore", "L_CollectionHandbookStore", "L_HandbookStore", "L_BagStore", "L_GameTpl", "L_Net"}) do
+    local out = {}
+    local function add(key, value) out[#out + 1] = key .. "=" .. tostring(value) end
+
+    -- 1) 关键全局是否存在（rawget / 懒加载）
+    for _, name in ipairs({"L_CatalogStore", "L_PetStore", "L_GameTpl", "L_Config", "L_WordsTpl", "L_DataUtil", "L_StoreManager", "L_Net", "L_BagStore"}) do
       local raw = G(name) and "y" or "n"
       local lazy = raw == "y" and "y" or (GG(name) and "y" or "n")
-      lines[#lines + 1] = name .. "=" .. raw .. "/" .. lazy
+      add(name, raw .. "/" .. lazy)
     end
-    local known = {}
-    pcall(function()
-      for key in pairs(_G) do
-        if type(key) == "string" and key:sub(1, 2) == "L_" and #known < 24 then known[#known + 1] = key end
-      end
-    end)
-    table.sort(known)
-    lines[#lines + 1] = "globals=" .. table.concat(known, ",")
-    local mgr = catchManager()
-    lines[#lines + 1] = "mgr=" .. (mgr and "y" or "n")
-    if mgr then
-      for _, m in ipairs({"GetTargetMonsterEntityHistoryCatchNum", "GetCurrentCatchBallId", "CanMonsterBeCatch"}) do
-        local ok, fn = pcall(function() return mgr[m] end)
-        lines[#lines + 1] = m .. "=" .. ((ok and fn ~= nil) and "y" or "n")
-      end
-    end
-    if mgr then
-      local arity = {}
-      pcall(function()
-        local methods = mgr:GetType():GetMethods(60)
-        for i = 0, methods.Length - 1 do
-          local m = methods[i]
-          if tostring(m.Name) == "CanMonsterBeCatch" then arity[#arity + 1] = tostring(m:GetParameters().Length) end
+
+    -- 2) 最近一只奇波：把所有可能存次数的容器都 dump 出来
+    local rows = scanNear(80)
+    local row = rows and rows[1]
+    if row then
+      add("nearest", string.format("%s petId=%s dex=%s src=%s", tostring(row.name), tostring(row.pet_id), tostring(row.dex), tostring(row.dex_source)))
+      local petId = tonumber(row.pet_id) or 0
+      local store = GG("L_CatalogStore")
+      local data
+      if store then pcall(function() data = store.data end) end
+      if data == nil and store then pcall(function() data = store:getData() end) end
+      if data and petId > 0 then
+        for _, field in ipairs({"petCatalog", "petAttr", "petCatalogMap", "waitGetRewardInfo", "cachedPetCatalogNew", "petElementAttr"}) do
+          local box
+          pcall(function() box = data[field] end)
+          if box then
+            local value
+            pcall(function() value = box[petId] end)
+            if value == nil then pcall(function() value = box[tostring(petId)] end) end
+            add("cat." .. field, value ~= nil and dumpFields(value, 16) or "nil")
+          end
         end
-      end)
-      lines[#lines + 1] = "CanMonsterBeCatch.arity=" .. table.concat(arity, "/")
-    end
-    local store, storeName = storeApi()
-    lines[#lines + 1] = "store=" .. tostring(storeName or "none")
-    lines[#lines + 1] = "balls=" .. tostring(#ballInventory())
-    local rows = scanNear(40)
-    if rows and rows[1] then
-      local row = rows[1]
-      lines[#lines + 1] = string.format("nearest=%s petId=%s dex=%s src=%s",
-        tostring(row.name), tostring(row.pet_id), tostring(row.dex), tostring(row.dex_source))
-      local catalog = GG("L_PetStore")
-      if catalog and row.pet_id and row.pet_id > 0 then
+      end
+      local petStore = GG("L_PetStore")
+      if petStore and petStore.getPetCatalogInfo and petId > 0 then
         local info
-        pcall(function()
-          if catalog.getPetCatalogInfo then info = catalog:getPetCatalogInfo(row.pet_id) end
-          if not info and catalog.GetPetCatalogInfo then info = catalog:GetPetCatalogInfo(row.pet_id) end
-        end)
-        if info then
-          local parts = {}
-          pcall(function()
-            for key, value in pairs(info) do
-              if #parts < 10 then parts[#parts + 1] = tostring(key) .. "=" .. tostring(value) end
-            end
-          end)
-          lines[#lines + 1] = "catalog=" .. table.concat(parts, ",")
-        else
-          lines[#lines + 1] = "catalogInfo=nil"
-        end
-      else
-        lines[#lines + 1] = "catalog=" .. (catalog and "y" or "n") .. "/petId=" .. tostring(row.pet_id)
+        pcall(function() info = petStore:getPetCatalogInfo(petId) end)
+        add("store.getPetCatalogInfo", dumpFields(info, 16))
       end
     else
-      lines[#lines + 1] = "nearest=none"
+      add("nearest", "none")
     end
-    -- store 形状探测：键名 + 关键方法是否存在 + data 首项字段
-    for _, storeName in ipairs({"L_CatalogStore", "L_PetStore"}) do
-      local store = GG(storeName)
-      if store then
-        local keys = {}
+
+    -- 3) 捕捉管理器：把所有和 Rate/Catch/Probab 有关的方法与字段列出来
+    local mgr = catchManager()
+    if mgr then
+      local methods = {}
+      pcall(function()
+        local list = mgr:GetType():GetMethods(60)
+        for i = 0, list.Length - 1 do
+          local name = tostring(list[i].Name)
+          if name:find("Rate") or name:find("Catch") or name:find("Probab") then
+            methods[#methods + 1] = name .. "/" .. tostring(list[i]:GetParameters().Length)
+          end
+        end
+      end)
+      add("mgr.methods", table.concat(methods, ","))
+      local fields = {}
+      pcall(function()
+        local list = mgr:GetType():GetFields(60)
+        for i = 0, list.Length - 1 do
+          local name = tostring(list[i].Name)
+          if name:find("Rate") or name:find("Catch") or name:find("Ball") then fields[#fields + 1] = name end
+        end
+      end)
+      add("mgr.fields", table.concat(fields, ","))
+    end
+
+    -- 4) 模板：卡名（L_GameTpl 的方法挂在元表上，pairs 看不到）
+    local game = GG("L_GameTpl")
+    if game then
+      local mt = getmetatable(game)
+      if mt then
+        local names = {}
+        local index = (type(mt) == "table" and mt.__index) or mt
+        pcall(function() for key in pairs(index) do if type(key) == "string" and #names < 24 then names[#names + 1] = key end end end)
+        table.sort(names)
+        add("tpl.meta", table.concat(names, ","))
+      end
+      for _, cardId in ipairs({1000001, 1000008}) do
+        local attempts = {}
         pcall(function()
-          for key in pairs(store) do
-            if #keys < 8 then keys[#keys + 1] = tostring(key) end
+          if game.getItemTpl then
+            local tpl = game:getItemTpl()
+            if tpl and tpl.getTplById then
+              local tplRow = tpl:getTplById(cardId)
+              attempts[#attempts + 1] = "getTplById=" .. dumpFields(tplRow, 6)
+              if tplRow and tpl.getName then attempts[#attempts + 1] = "name=" .. tostring(tpl:getName(tplRow)) end
+            end
           end
         end)
-        lines[#lines + 1] = storeName .. "Keys=" .. table.concat(keys, ",")
-        for _, method in ipairs({"GetPetCatalogInfo", "getPetCatalogInfo", "GetCatalogInfo", "getInfo", "GetInfo"}) do
-          local ok, fn = pcall(function() return store[method] end)
-          lines[#lines + 1] = storeName .. "." .. method .. "=" .. ((ok and fn ~= nil) and "y" or "n")
-        end
-        local data = store.data
-        if data == nil then pcall(function() data = store:getData() end) end
-        if data then
-          local dataKeys = {}
-          pcall(function() for k in pairs(data) do if #dataKeys < 8 then dataKeys[#dataKeys + 1] = tostring(k) end end end)
-          lines[#lines + 1] = storeName .. ".dataKeys=" .. table.concat(dataKeys, ",")
-          local dumped = 0
-          pcall(function()
-            for key, value in pairs(data) do
-              if dumped >= 1 then break end
-              local fields = {}
-              pcall(function()
-                for field, fieldValue in pairs(value) do
-                  if #fields < 10 then fields[#fields + 1] = tostring(field) .. "=" .. tostring(fieldValue) end
-                end
-              end)
-              lines[#lines + 1] = string.format("%s.data[%s]=%s", storeName, tostring(key), table.concat(fields, ","))
-              dumped = dumped + 1
-            end
-          end)
-        end
+        pcall(function() if game.getItemTplById then attempts[#attempts + 1] = "getItemTplById=" .. dumpFields(game:getItemTplById(cardId), 6) end end)
+        pcall(function() if game.getItemName then attempts[#attempts + 1] = "getItemName=" .. tostring(game:getItemName(cardId)) end end)
+        add("item" .. tostring(cardId), table.concat(attempts, " ; "))
       end
     end
-    local text = table.concat(lines, " ")
-    note("探测：" .. text)
-    return "ok|" .. text
+
+    local login = {}
+    pcall(function()
+      for key in pairs(_G) do
+        if type(key) == "string" and (key:find("Login") or key:find("Enter") or key:find("Start") or key:find("Loading")) and #login < 16 then
+          login[#login + 1] = key
+        end
+      end
+    end)
+    table.sort(login)
+    add("loginGlobals", table.concat(login, ","))
+    local registry = GG("L_ManagerRegistry")
+    if registry then
+      local keys = {}
+      pcall(function() for key in pairs(registry) do if #keys < 20 then keys[#keys + 1] = tostring(key) end end end)
+      add("registry", table.concat(keys, ","))
+    end
+
+    for _, name in ipairs({"L_WordsTpl", "L_Config", "L_DataUtil", "L_Lang"}) do
+      local obj = GG(name)
+      if obj then
+        local keys = {}
+        pcall(function() for key in pairs(obj) do if #keys < 12 then keys[#keys + 1] = tostring(key) end end end)
+        local mt = getmetatable(obj)
+        if mt then
+          local index = (type(mt) == "table" and mt.__index) or mt
+          pcall(function() for key in pairs(index) do if #keys < 24 then keys[#keys + 1] = tostring(key) end end end)
+        end
+        add(name .. ".keys", table.concat(keys, ","))
+      end
+      local tries = {}
+      local words = GG("L_WordsTpl")
+      if words then
+        for _, method in ipairs({"getWord", "GetWord", "getText", "GetText", "getName", "GetName"}) do
+          local fn
+          pcall(function() fn = words[method] end)
+          if type(fn) == "function" then
+            for _, key in ipairs({tostring(1000001), "item_1000001", "1000001_name"}) do
+              local ok, value = pcall(function() return fn(words, key) end)
+              if ok and value ~= nil then tries[#tries + 1] = method .. "(" .. key .. ")=" .. tostring(value) end
+            end
+          end
+        end
+      end
+      if #tries > 0 then add(name .. ".try", table.concat(tries, " ; ")) end
+    end
+
+    do
+      local pm = playerManager()
+      add("PlayerManager", pm and "y" or "n")
+      if pm then
+        local hand, prob
+        pcall(function() hand = pm.m_PetHandBookInfoDic end)
+        pcall(function() prob = pm.m_serverCatchProbabilityDict end)
+        local function sizeOf(dict)
+          if not dict then return "nil" end
+          local count = -1
+          pcall(function() count = dict.Count or dict.count or -1 end)
+          return tostring(count)
+        end
+        add("handbookDict", sizeOf(hand))
+        add("probabilityDict", sizeOf(prob))
+      end
+    end
+
+    do
+      local toasts = {}
+      pcall(function()
+        for key in pairs(_G) do
+          if type(key) == "string" and (key:find("Msg") or key:find("Tip") or key:find("Toast") or key:find("Fly")) and #toasts < 20 then
+            toasts[#toasts + 1] = key
+          end
+        end
+      end)
+      table.sort(toasts)
+      add("toastGlobals", table.concat(toasts, ","))
+      add("toastWrapped", tostring(S.toastWrapped or 0))
+    end
+
+    local text = table.concat(out, " § ")
+    S.probeText = text
+    note(string.format("探测完成：%d 段（已写入“复制诊断信息”）", #out))
+    return "ok|" .. string.format("探测完成：%d 段，点“复制诊断信息”取全文", #out)
   end)
   if okAll then return ret end
   return "ERR|" .. clean(ret)
 end
 
--- 关闭状态也允许 C++ 推送上下文（球兜底 / 手动球 / 世界 ID）
-function S.setContext(ballFallback, ballOverride, world)
+-- 登录页自动进入：逐个尝试常见入口（找不到就返回 had=none，便于探测）
+function S.tryEnter()
+  local tried = {}
+  local function attempt(label, fn)
+    local ok, err = pcall(fn)
+    tried[#tried + 1] = label .. "=" .. (ok and "ok" or clean(err))
+    return ok
+  end
+  for _, name in ipairs({"L_LoginMgr", "L_LoginManager", "L_LoginStore", "L_PlayerManager", "L_LoadingMediator"}) do
+    local obj = GG(name)
+    if obj then
+      for _, method in ipairs({"EnterGame", "enterGame", "StartGame", "startGame", "EnterWorld", "enterWorld", "OnClickEnter", "Login", "login", "Enter"}) do
+        local fn
+        pcall(function() fn = obj[method] end)
+        if type(fn) == "function" then
+          if attempt(name .. "." .. method, function() return fn(obj) end) then
+            return "ok|" .. table.concat(tried, ",")
+          end
+        end
+      end
+    end
+  end
+  local cs = CS and CS.Lens and CS.Lens.Gameplay
+  if cs then
+    for _, path in ipairs({"Login", "Modules.Login", "Modules.Azur"}) do
+      pcall(function()
+        local mod = cs
+        for part in tostring(path):gmatch("[^%.]+") do mod = mod and mod[part] end
+        if mod then
+          for _, method in ipairs({"EnterGame", "StartGame", "Login"}) do
+            local fn = mod[method]
+            if type(fn) == "function" then attempt("CS." .. path .. "." .. method, function() return fn() end) end
+          end
+        end
+      end)
+    end
+  end
+  return "ERR|" .. (#tried > 0 and table.concat(tried, ",") or "未找到登录入口")
+end
+
+-- 屏蔽捕捉失败时的提示弹窗（例如“战斗单位不存在”）
+local TOAST_NAMES = {"L_FlyMsg", "L_FlyMsgMgr", "L_MessageMgr", "L_TipMgr", "L_ToastMgr", "L_FlyWordMgr"}
+local TOAST_METHODS = {"show", "Show", "showMsg", "ShowMsg", "tip", "Tip", "addMsg", "AddMsg", "fly", "Fly", "showFlyMsg"}
+local BLOCK_WORDS = {"战斗单位不存在", "单位不存在", "目标不存在"}
+
+function installToastFilter()
+  if S.toastFiltered then return end
+  local wrapped = 0
+  for _, name in ipairs(TOAST_NAMES) do
+    local obj = GGC(name)
+    if obj then
+      for _, method in ipairs(TOAST_METHODS) do
+        local fn
+        pcall(function() fn = obj[method] end)
+        if type(fn) == "function" then
+          local ok = pcall(function()
+            obj[method] = function(self, text, ...)
+              local message = tostring(text or "")
+              for _, word in ipairs(BLOCK_WORDS) do
+                if message:find(word, 1, true) then return end
+              end
+              return fn(self, text, ...)
+            end
+          end)
+          if ok then wrapped = wrapped + 1 end
+        end
+      end
+    end
+  end
+  S.toastFiltered = wrapped > 0
+  S.toastWrapped = wrapped
+  return wrapped
+end
+
+-- 未在捕捉时也允许 C++ 推送上下文（卡兜底 / 手动卡 / 世界 ID / 允许列表）
+function S.setContext(ballFallback, ballOverride, world, ballList)
   S.ballFallback = tonumber(ballFallback) or 0
   S.ballOverride = tonumber(ballOverride) or 0
   local worldNow = tonumber(world) or 0
   if worldNow > 0 then S.world = worldNow end
+  S.allowBalls = {}
+  local anyAllowed = false
+  for token in tostring(ballList or ""):gmatch("[^,%s]+") do
+    local id = tonumber(token)
+    if id and id > 0 then S.allowBalls[id] = true; anyAllowed = true end
+  end
+  S.allowAllBalls = not anyAllowed
   return "ok"
 end
 

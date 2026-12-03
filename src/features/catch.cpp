@@ -38,7 +38,7 @@ struct State {
     bool enabled{};
     int mode{};                    // 0 = 附近，1 = 指定奇波全图
     double radius{35.0};
-    int dex_limit{5};
+    int dex_limit{5};   // 固定 5：图鉴未满模式下每物种最多抓 5 只
     int wait_seconds{12};
     bool weaken_boss{true};
     double hp_percent{15.0};
@@ -46,7 +46,11 @@ struct State {
     int ball_override{};   // >0 时强制使用该星结道具 ID，0 = 自动
     double tp_delay{1.5};  // 瞬移后等待 / 两次瞬移的最小间隔（秒）
     double cap_delay{3.0}; // 两次捕捉之间的间隔（秒）
-    bool skip_air{false};   // 跳过高度差过大的空中奇波
+    bool skip_air{false};
+    bool auto_enter{false};
+    bool skip_boss{true};
+    bool point_once{true};  // 到达点位即标记已访问   // BOSS 一律不抓  // auto enter game from login screen   // 跳过高度差过大的空中奇波
+    std::string balls_allowed;  // 允许使用的星结卡 ID（逗号分隔，空 = 全部）
 
     std::vector<std::string> targets;
     std::string targets_text;
@@ -58,8 +62,9 @@ struct State {
     std::string points_error;
     ULONGLONG points_at{};
     std::size_t point_total{};
+    std::size_t point_group{};
     int world_id{};
-    // 游戏把上次使用的星结球写进 PlayerPrefs（注册表）；GetCurrentCatchBallId 返回 0 时用它兜底。
+    // 游戏把上次使用的星结卡写进 PlayerPrefs（注册表）；GetCurrentCatchBallId 返回 0 时用它兜底。
     int registry_ball{};
     ULONGLONG registry_ball_at{};
     // 点位为空时自动补扫一次全图（等价于点一下“扫描全图”），每个世界冷却 30 秒。
@@ -72,6 +77,9 @@ struct State {
 
     ULONGLONG next_tick{};
     ULONGLONG next_retry{};
+    ULONGLONG next_enter{};
+    int enter_attempts{};
+    int slow_ticks{};
     bool goto_pending{};
     bool arrived{};
     double goto_x{}, goto_y{}, goto_z{};
@@ -169,10 +177,10 @@ void RememberError(std::string text) {
 
 // 供 Apply/Set 使用：任何没见过的 key 都拒绝，避免菜单与后端静默错位。
 bool Known(std::string_view key) {
-    static constexpr std::array<std::string_view, 15> keys{
+    static constexpr std::array<std::string_view, 19> keys{
         "enabled", "nearMode", "mapMode", "dexMode", "radius", "dexLimit",
         "waitSeconds", "weakenBoss", "hpPercent", "allowUnknown", "targets", "ball",
-        "tpDelay", "capDelay", "skipAir"};
+        "tpDelay", "capDelay", "skipAir", "balls", "autoEnter", "skipBoss", "pointOnce"};
     return std::find(keys.begin(), keys.end(), key) != keys.end();
 }
 
@@ -184,7 +192,8 @@ bool Goto(double x, double y, double z, std::string& error) {
         return false;
     }
     if (world_map::Pending()) { error.clear(); return false; }
-    // 与大世界收集页完全一致的传送路径：信任点位自带高度（has_height=true）。
+    // 单次传送，参数与大世界收集页一致；不再做“采样失败再回退”的二次下发，
+    // 那会在 Pending 状态下重复请求，可能把主线程卡住。
     if (!world_map::GroundTeleport(x, y, z, true, 200, error)) return false;
     self.goto_pending = true;
     self.arrived = false;
@@ -265,11 +274,19 @@ void RefreshPoints(ULONGLONG interval) {
             const auto items = collection->find("items");
             if (items != collection->end() && items->is_array()) {
                 total_items = items->size();
+                // 先数一遍 group 5 的总数：点位是“按距离排序”的，只取前 N 个会永远
+                // 局限在玩家附近。这里按步长抽样，让队列覆盖整张地图。
+                std::size_t groupTotal = 0;
+                for (const auto& item : *items)
+                    if (item.is_object() && item.value("group", 0) == 5) ++groupTotal;
+                const std::size_t stride = groupTotal > 600 ? (groupTotal + 599) / 600 : 1;
+                std::size_t groupSeen = 0;
                 for (const auto& item : *items) {
                     if (!item.is_object()) continue;
                     if (item.value("group", 0) != 5) continue;      // 5 = 奇波 / 强敌 / 栖息区 / 刷新点
                     ++group_items;
-                    if (rows >= 240) continue;
+                    if (stride > 1 && (groupSeen++ % stride) != 0) continue;
+                    if (rows >= 600) continue;
                     auto name = item.value("name", std::string());
                     if (name.empty()) continue;
                     const auto id = item.value("id", 0);
@@ -291,10 +308,11 @@ void RefreshPoints(ULONGLONG interval) {
         int world{};
         std::string world_error;
         if (game_snapshot::CurrentWorldId(*self.api, world, world_error) && world > 0) {
-            if (self.world_id && world != self.world_id) self.next_points = 0;   // 换图后立刻重扫下一轮
+            if (self.world_id && world != self.world_id) { self.next_points = 0; self.next_tick = GetTickCount64() + 3000; }   // 换图后立刻重扫下一轮
             self.world_id = world;
         }
         self.points_text = std::move(text);
+        self.point_group = group_items;
         self.point_count = rows;
         self.points_at = now;
         self.point_total = total_items;
@@ -330,7 +348,8 @@ std::string BuildTickSource() {
     return std::string(head) + targets + "," + points + "," + std::to_string(RegistryBallId()) + "," +
         std::to_string(self.ball_override) + "," + std::to_string(self.world_id) + "," +
         std::to_string(self.tp_delay) + "," + std::to_string(self.cap_delay) + "," +
-        (self.skip_air ? "true" : "false") + ")";
+        (self.skip_air ? "true" : "false") + "," + Quote(self.balls_allowed) + "," +
+        (self.skip_boss ? "true" : "false") + "," + (self.point_once ? "true" : "false") + ")";
 }
 }   // namespace
 
@@ -351,7 +370,7 @@ bool Initialize(Il2cpp& api, LuaBridge& lua, std::string& error) {
         self.reasons.clear();
         for (const auto key : {"enabled", "nearMode", "mapMode", "dexMode", "radius", "dexLimit",
                                "waitSeconds", "weakenBoss", "hpPercent", "allowUnknown", "targets", "ball",
-                               "tpDelay", "capDelay", "skipAir"}) {
+                               "tpDelay", "capDelay", "skipAir", "balls", "autoEnter", "skipBoss", "pointOnce"}) {
             self.reasons[key] = "";
         }
         if (!world_map::Available("groundTeleport")) self.reasons["enabled"] = world_map::Reason("groundTeleport");
@@ -399,8 +418,10 @@ bool Set(std::string_view key, double value, std::string& error) {
         else if (key == "tpDelay") self.tp_delay = std::clamp(value, 0.0, 15.0);
         else if (key == "capDelay") self.cap_delay = std::clamp(value, 0.0, 60.0);
         else if (key == "skipAir") self.skip_air = on;
+        else if (key == "autoEnter") self.auto_enter = on;
+        else if (key == "skipBoss") self.skip_boss = on;
+        else if (key == "pointOnce") self.point_once = on;
         else if (key == "radius") self.radius = std::clamp(value, 5.0, 120.0);
-        else if (key == "dexLimit") self.dex_limit = static_cast<int>(std::clamp(value, 1.0, 50.0));
         else if (key == "waitSeconds") self.wait_seconds = static_cast<int>(std::clamp(value, 1.0, 30.0));
         else if (key == "weakenBoss") self.weaken_boss = on;
         else if (key == "hpPercent") self.hp_percent = std::clamp(value, 5.0, 60.0);
@@ -414,7 +435,13 @@ bool SetText(std::string_view key, std::string_view value, std::string& error) {
     auto& self = S();
     try {
         Require(self.initialized, "捕捉尚未初始化");
-        if (key != "targets") { error = "未知的捕捉文本设置项"; return false; }
+        if (key != "targets" && key != "balls") { error = "未知的捕捉文本设置项"; return false; }
+        if (key == "balls") {
+            self.balls_allowed = Trim(value);
+            if (self.balls_allowed.size() > 200) self.balls_allowed.resize(200);
+            self.next_tick = 0;
+            return true;
+        }
         std::vector<std::string> names;
         std::size_t offset = 0;
         std::size_t total = 0;
@@ -502,6 +529,24 @@ bool Action(std::string_view key, std::string& error) {
     return UiCommand(key, {}, error);
 }
 
+// Login screen auto enter, called by Application while gameplay_active is false.
+void AutoEnter() {
+    auto& self = S();
+    if (!self.auto_enter) return;
+    const auto now = GetTickCount64();
+    if (now < self.next_enter) return;
+    self.next_enter = now + 1500;
+    std::string result;
+    if (!Evaluate("return __kibo_capture.tryEnter()", result)) return;
+    if (result.starts_with("ok|")) {
+        self.enter_attempts = 0;
+        SetStatus("auto enter requested");
+    } else {
+        ++self.enter_attempts;
+        if (self.enter_attempts <= 3) SetStatus("auto enter: no entry found");
+    }
+}
+
 void Tick() {
     auto& self = S();
     if (!self.initialized || !self.api || !self.api->IsGameThread()) return;
@@ -509,14 +554,14 @@ void Tick() {
         const auto now = GetTickCount64();
         if (!self.enabled) {
             self.arrived = false;
-            // 关闭状态也把上下文推给 Lua（球兜底 / 世界 ID），并低频采样点位，
+            // 关闭状态也把上下文推给 Lua（卡兜底 / 世界 ID），并低频采样点位，
             // 这样界面上的“点位 N”“星结道具”反映的是真实数据状态。
             std::string ignored;
             char context[160]{};
-            std::snprintf(context, sizeof(context), "return __kibo_capture.setContext(%d,%d,%d)",
-                RegistryBallId(), self.ball_override, self.world_id);
+            std::snprintf(context, sizeof(context), "return __kibo_capture.setContext(%d,%d,%d,%s)",
+                RegistryBallId(), self.ball_override, self.world_id, Quote(self.balls_allowed).c_str());
             Evaluate(context, ignored);
-            RefreshPoints(1000);
+            RefreshPoints(4000);
             return;
         }
         if (now < self.next_retry) return;
@@ -530,7 +575,7 @@ void Tick() {
         // "A ground teleport is already pending"。
         if (self.goto_pending || world_map::Pending()) { self.phase = "travel"; return; }
 
-        RefreshPoints(500);
+        RefreshPoints(3000);
 
         // 点位为空时自动补扫：0 条点位通常意味着刚进图 / 换图，或还没触发过服务端雷达。
         if (self.point_count == 0 && !self.goto_pending) {
@@ -550,9 +595,28 @@ void Tick() {
         }
 
         std::string directive;
+        const auto tick_start = GetTickCount64();
         if (!Evaluate(BuildTickSource(), directive)) {
             RememberError(self.lua_error.empty() ? "捕捉状态机调用失败" : self.lua_error);
             return;
+        }
+        // 看门狗：单次脚本调用超过 2 秒说明扫描/反射把主线程拖住了，自动停用避免整局卡死。
+        {
+            const auto tick_cost = GetTickCount64() - tick_start;
+            if (tick_cost > 2000) {
+                ++self.slow_ticks;
+                self.next_tick = GetTickCount64() + 5000;   // 先冷却 5 秒，避免连续拖住主线程
+                char message[160]{};
+                std::snprintf(message, sizeof(message), "capture tick took %llu ms, pausing 5s (%d)",
+                    static_cast<unsigned long long>(tick_cost), self.slow_ticks);
+                SetStatus(message);
+                if (self.slow_ticks >= 3) {
+                    self.enabled = false;                   // 连续三次就彻底停，交给用户手动开
+                    SetStatus("capture auto-stopped after repeated slow ticks");
+                }
+                return;
+            }
+            if (tick_cost < 500) self.slow_ticks = 0;
         }
         self.error.clear();
         if (directive.starts_with("goto|")) {
@@ -686,8 +750,13 @@ std::string SnapshotJson() {
         document["tpDelay"] = self.tp_delay;
         document["capDelay"] = self.cap_delay;
         document["skipAir"] = self.skip_air;
+        document["autoEnter"] = self.auto_enter;
+        document["skipBoss"] = self.skip_boss;
+        document["pointOnce"] = self.point_once;
+        document["ballsAllowed"] = self.balls_allowed;
         document["pointsError"] = self.points_error;
         document["pointsTotal"] = self.point_total;
+    document["pointsGroup"] = self.point_group;
         document["pointsAge"] = self.points_at ? static_cast<double>(now - self.points_at) / 1000.0 : 0.0;
         Json wanted = Json::array();
         for (const auto& name : self.targets) wanted.push_back(name);

@@ -12,6 +12,8 @@ bool Initialize(Il2cpp& api, LuaBridge& lua, std::string& error);
 bool Set(std::string_view key, double value, std::string& error);
 bool SetText(std::string_view key, std::string_view value, std::string& error);
 bool Action(std::string_view key, std::string& error);
+// Called by Application while gameplay is inactive (login screen).
+void AutoEnter();
 void Tick();
 bool Stop(std::string& error);
 bool Available(std::string_view key);

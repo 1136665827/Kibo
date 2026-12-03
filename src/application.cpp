@@ -301,7 +301,10 @@ struct Application::Impl {
             if (state.available) {
                 const auto backend = feature.at("backend").get<std::string>();
                 const auto key = feature.at("key").get<std::string>();
-                if (backend != "app" && !gameplay_active.load(std::memory_order_acquire)) {
+                // 捕捉相关设置在登录页也允许修改：否则自动捕捉开着时进世界会立刻触发，
+                // 而玩家在此之前关不掉它。
+                const bool editableOutsideGameplay = backend == "catch";
+                if (backend != "app" && !gameplay_active.load(std::memory_order_acquire) && !editableOutsideGameplay) {
                     state.available = false; state.reason = "等待进入游戏世界";
                 }
                 else if (backend == "app") { state.available = true; state.reason.clear(); }
@@ -310,7 +313,11 @@ struct Application::Impl {
                 else if (backend == "battle") { state.available = battle::Available(key); state.reason = battle::Reason(key); }
                 else if (backend == "movement") { state.available = movement::Available(key); state.reason = movement::Reason(key); }
                 else if (backend == "world") { state.available = world::Available(key); state.reason = world::Reason(key); }
-                else if (backend == "catch") { state.available = capture::Available(key); state.reason = capture::Reason(key); }
+                else if (backend == "catch") {
+                    // 未进入大世界时也要能改捕捉设置（否则自动捕捉开着时无法在登录页关掉）。
+                    if (!gameplay_active.load(std::memory_order_acquire)) { state.available = true; state.reason.clear(); }
+                    else { state.available = capture::Available(key); state.reason = capture::Reason(key); }
+                }
                 else if (backend == "lua") {
                     const auto* module = FindModule(feature.value("module", ""));
                     if (module && module->spec.value("initialize", true)) {
@@ -1324,7 +1331,11 @@ void Application::OnGameFrame() {
                 else state.Error("Menu input watchdog released a stuck input block");
             }
         } else state.input_guard_stuck = 0;
-        if (!gameplay_active) { state.PollHotkeys(); return; }
+        if (!gameplay_active) {
+        state.PollHotkeys();
+        capture::AutoEnter();
+        return;
+    }
         if (!metadata_advanced) state.api.AdvanceMetadata();
         state.InitializeGame(now);
         state.InitializeLua(now);
