@@ -46,6 +46,7 @@ struct State {
     int ball_override{};   // >0 时强制使用该星结道具 ID，0 = 自动
     double tp_delay{1.5};  // 瞬移后等待 / 两次瞬移的最小间隔（秒）
     double cap_delay{3.0}; // 两次捕捉之间的间隔（秒）
+    bool skip_air{true};   // 跳过高度差过大的空中奇波
 
     std::vector<std::string> targets;
     std::string targets_text;
@@ -168,10 +169,10 @@ void RememberError(std::string text) {
 
 // 供 Apply/Set 使用：任何没见过的 key 都拒绝，避免菜单与后端静默错位。
 bool Known(std::string_view key) {
-    static constexpr std::array<std::string_view, 14> keys{
+    static constexpr std::array<std::string_view, 15> keys{
         "enabled", "nearMode", "mapMode", "dexMode", "radius", "dexLimit",
         "waitSeconds", "weakenBoss", "hpPercent", "allowUnknown", "targets", "ball",
-        "tpDelay", "capDelay"};
+        "tpDelay", "capDelay", "skipAir"};
     return std::find(keys.begin(), keys.end(), key) != keys.end();
 }
 
@@ -183,7 +184,8 @@ bool Goto(double x, double y, double z, std::string& error) {
         return false;
     }
     if (world_map::Pending()) { error.clear(); return false; }
-    if (!world_map::GroundTeleport(x, y, z, true, 200, error)) return false;
+    // has_height=false：以 (x,y,z) 为起点向下采样地面，避免落到空中奇波的高度。
+    if (!world_map::GroundTeleport(x, y, z, false, 200, error)) return false;
     self.goto_pending = true;
     self.arrived = false;
     self.goto_x = x;
@@ -200,8 +202,9 @@ void PollArrival() {
     std::string error;
     const bool known = movement::GetPosition(x, y, z, error);
     if (known) {
-        const double dx = x - self.goto_x, dy = y - self.goto_y, dz = z - self.goto_z;
-        if (std::sqrt(dx * dx + dy * dy + dz * dz) <= kArriveRadius) {
+        const double dx = x - self.goto_x, dz = z - self.goto_z;
+        const double dy = y - self.goto_y;
+        if (std::sqrt(dx * dx + dz * dz) <= kArriveRadius && std::fabs(dy) <= 80.0) {
             self.goto_pending = false;
             self.arrived = true;
             SetStatus("已到达目标点");
@@ -326,7 +329,8 @@ std::string BuildTickSource() {
         self.arrived ? "true" : "false");
     return std::string(head) + targets + "," + points + "," + std::to_string(RegistryBallId()) + "," +
         std::to_string(self.ball_override) + "," + std::to_string(self.world_id) + "," +
-        std::to_string(self.tp_delay) + "," + std::to_string(self.cap_delay) + ")";
+        std::to_string(self.tp_delay) + "," + std::to_string(self.cap_delay) + "," +
+        (self.skip_air ? "true" : "false") + ")";
 }
 }   // namespace
 
@@ -347,7 +351,7 @@ bool Initialize(Il2cpp& api, LuaBridge& lua, std::string& error) {
         self.reasons.clear();
         for (const auto key : {"enabled", "nearMode", "mapMode", "dexMode", "radius", "dexLimit",
                                "waitSeconds", "weakenBoss", "hpPercent", "allowUnknown", "targets", "ball",
-                               "tpDelay", "capDelay"}) {
+                               "tpDelay", "capDelay", "skipAir"}) {
             self.reasons[key] = "";
         }
         if (!world_map::Available("groundTeleport")) self.reasons["enabled"] = world_map::Reason("groundTeleport");
@@ -379,6 +383,9 @@ bool Set(std::string_view key, double value, std::string& error) {
             if (!on) {
                 std::string ignored;
                 Evaluate("return __kibo_capture.stop()", ignored);
+                // 关闭时取消任何在途贴地传送，避免 PlayerToOutStuck 抑制残留导致角色失控。
+                std::string cancel_error;
+                world_map::CancelTransfer(cancel_error);
                 self.phase = "idle";
                 self.status.clear();
             }
@@ -391,6 +398,7 @@ bool Set(std::string_view key, double value, std::string& error) {
         } else if (key == "ball") self.ball_override = static_cast<int>(std::clamp(value, 0.0, 99999999.0));
         else if (key == "tpDelay") self.tp_delay = std::clamp(value, 0.0, 15.0);
         else if (key == "capDelay") self.cap_delay = std::clamp(value, 0.0, 60.0);
+        else if (key == "skipAir") self.skip_air = on;
         else if (key == "radius") self.radius = std::clamp(value, 5.0, 120.0);
         else if (key == "dexLimit") self.dex_limit = static_cast<int>(std::clamp(value, 1.0, 50.0));
         else if (key == "waitSeconds") self.wait_seconds = static_cast<int>(std::clamp(value, 1.0, 30.0));
@@ -600,6 +608,8 @@ bool Stop(std::string& error) {
         self.arrived = false;
         std::string ignored;
         Evaluate("return __kibo_capture.stop()", ignored);
+        std::string cancel_error;
+        world_map::CancelTransfer(cancel_error);
         self.phase = "idle";
         self.status.clear();
         self.error.clear();
@@ -669,6 +679,7 @@ std::string SnapshotJson() {
         document["ballSetting"] = self.ball_override;
         document["tpDelay"] = self.tp_delay;
         document["capDelay"] = self.cap_delay;
+        document["skipAir"] = self.skip_air;
         document["pointsError"] = self.points_error;
         document["pointsTotal"] = self.point_total;
         document["pointsAge"] = self.points_at ? (now - self.points_at) / 1000 : 0;

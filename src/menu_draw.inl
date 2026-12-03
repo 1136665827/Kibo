@@ -644,6 +644,7 @@ void Application::Draw() {
                     number("catch.tpDelay", "瞬移后延迟", "%.1f s", 0.0f, 15.0f);
                     number("catch.capDelay", "两次捕捉间隔", "%.1f s", 0.0f, 60.0f);
                     toggle("catch.allowUnknown", "图鉴次数未知时也尝试", false);
+                    toggle("catch.skipAir", "跳过空中奇波（高度差 > 12m）", false);
                     rule(4);
                     {
                         const float half_action = (card.Width() - 8 * scale) * .5f;

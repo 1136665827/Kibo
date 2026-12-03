@@ -193,7 +193,7 @@ local function storeFor(className)
 end
 
 local function storeApi()
-  for _, name in ipairs({"PetHandbookStore", "PetStore", "CollectionHandbookStore", "HandbookStore"}) do
+  for _, name in ipairs({"CatalogStore", "PetCatalogStore", "PetHandbookStore", "PetStore", "CollectionHandbookStore", "HandbookStore"}) do
     local store = storeFor(name)
     if store then return store, name end
   end
@@ -202,7 +202,8 @@ end
 
 -- 游戏自己的 Lua store（部分客户端图鉴数据只在这里）
 local function luaStoreInfo(petId)
-  for _, name in ipairs({"L_PetHandbookStore", "L_PetStore", "L_CollectionHandbookStore", "L_HandbookStore"}) do
+  -- L_CatalogStore 是游戏里的「图鉴」store（含奇波图鉴）；其余为兼容旧命名。
+  for _, name in ipairs({"L_CatalogStore", "L_PetHandbookStore", "L_PetStore", "L_CollectionHandbookStore", "L_HandbookStore"}) do
     local store = G(name)
     if store then
       local info
@@ -211,7 +212,8 @@ local function luaStoreInfo(petId)
         if data and data[petId] then info = data[petId] end
       end)
       if not info then
-        for _, method in ipairs({"getPetInfo", "GetPetInfo", "getInfo", "GetInfo", "getHandbookInfo"}) do
+        for _, method in ipairs({"GetPetCatalogInfo", "getPetCatalogInfo", "GetCatalogInfo", "getCatalogInfo",
+                                 "getPetInfo", "GetPetInfo", "getInfo", "GetInfo", "getHandbookInfo"}) do
           pcall(function() info = store[method](store, petId) end)
           if info then break end
         end
@@ -225,11 +227,30 @@ end
 
 local function infoCount(info)
   if info == nil then return nil end
-  local candidates = {info.obtainCount, info.obtain_count, info.reportRewardTimes, info.surveyCount, info.catchTimes}
+  if type(info) == "number" then return tonumber(info) end
+  local candidates = {
+    info.obtainCount, info.obtain_count, info.ObtainCount,
+    info.reportRewardTimes, info.report_reward_times, info.ReportRewardTimes,
+    info.surveyCount, info.survey_count, info.SurveyCount,
+    info.catchTimes, info.catch_times, info.CatchTimes,
+    info.count, info.num, info.value,
+  }
   for _, value in ipairs(candidates) do
     local v = tonumber(value)
     if v and v >= 0 then return v end
   end
+  -- 兜底：对象里带 count/times 的数值字段
+  local ok, found = pcall(function()
+    for key, value in pairs(info) do
+      local name = tostring(key):lower()
+      if name:find("count", 1, true) or name:find("times", 1, true) then
+        local v = tonumber(value)
+        if v and v >= 0 then return v end
+      end
+    end
+    return nil
+  end)
+  if ok then return found end
   return nil
 end
 
@@ -788,11 +809,15 @@ end
 local function pickNear(radius, dexLimit, allowUnknown, weakenBoss)
   local rows, err = scanNear(radius)
   if err then return nil, err end
+  local origin = playerPosition()
   local t = now()
-  local cooled, full, blocked = 0, 0, 0
+  local cooled, full, blocked, airborne = 0, 0, 0, 0
+  local originY = origin and origin.y or 0
   for _, row in ipairs(rows) do
     local untilTime = S.cooldown[row.uuid]
-    if untilTime and t < untilTime then
+    if S.skipAir and math.abs((row.y or originY) - originY) > 12 then
+      airborne = airborne + 1
+    elseif untilTime and t < untilTime then
       cooled = cooled + 1
     elseif (not row.catchable) and row.boss then
       -- 只有 BOSS 必须先打残；普通奇波即使接口返回不可捕捉也照常尝试（结果由服务器裁决）。
@@ -806,7 +831,8 @@ local function pickNear(radius, dexLimit, allowUnknown, weakenBoss)
     end
   end
   if #rows == 0 then return nil, nil, "半径内没有奇波" end
-  return nil, nil, string.format("附近 %d 只：冷却 %d · 图鉴已满 %d · 不可捕捉 %d", #rows, cooled, full, blocked)
+  return nil, nil, string.format("附近 %d 只：冷却 %d · 图鉴已满 %d · 不可捕捉 %d · 空中 %d",
+    #rows, cooled, full, blocked, airborne)
 end
 
 local function pickSpawn(targets, origin)
@@ -826,7 +852,7 @@ local function pickSpawn(targets, origin)
   return nil, nil, rows
 end
 
-function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown, arrived, targets, points, ballFallback, ballOverride, world, tpDelay, capDelay)
+function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown, arrived, targets, points, ballFallback, ballOverride, world, tpDelay, capDelay, skipAir)
   local okAll, ret = pcall(function()
     radius = bounded(radius, 25, 1, 120)
     dexLimit = bounded(dexLimit, 5, 1, 50)
@@ -851,6 +877,7 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
     S.ballOverride = tonumber(ballOverride) or 0
     S.tpDelay = bounded(tpDelay, 1.5, 0, 15)
     S.capDelay = bounded(capDelay, 3, 0, 60)
+    S.skipAir = flag(skipAir)
     local worldNow = tonumber(world) or 0
     if worldNow > 0 and S.world and S.world ~= worldNow then
       -- 换图：上一张图的 visited 不能沿用到新图。
@@ -1147,7 +1174,7 @@ end
 function S.probe()
   local okAll, ret = pcall(function()
     local lines = {}
-    for _, name in ipairs({"L_PetHandbookStore", "L_PetStore", "L_CollectionHandbookStore", "L_HandbookStore", "L_BagStore"}) do
+    for _, name in ipairs({"L_CatalogStore", "L_PetHandbookStore", "L_PetStore", "L_CollectionHandbookStore", "L_HandbookStore", "L_BagStore"}) do
       lines[#lines + 1] = name .. "=" .. (G(name) and "y" or "n")
     end
     local mgr = catchManager()
@@ -1166,6 +1193,27 @@ function S.probe()
       local row = rows[1]
       lines[#lines + 1] = string.format("nearest=%s petId=%s dex=%s src=%s",
         tostring(row.name), tostring(row.pet_id), tostring(row.dex), tostring(row.dex_source))
+      local catalog = G("L_CatalogStore")
+      if catalog and row.pet_id and row.pet_id > 0 then
+        local info
+        pcall(function()
+          if catalog.GetPetCatalogInfo then info = catalog:GetPetCatalogInfo(row.pet_id) end
+          if not info and catalog.getPetCatalogInfo then info = catalog:getPetCatalogInfo(row.pet_id) end
+        end)
+        if info then
+          local parts = {}
+          pcall(function()
+            for key, value in pairs(info) do
+              if #parts < 10 then parts[#parts + 1] = tostring(key) .. "=" .. tostring(value) end
+            end
+          end)
+          lines[#lines + 1] = "catalog=" .. table.concat(parts, ",")
+        else
+          lines[#lines + 1] = "catalogInfo=nil"
+        end
+      else
+        lines[#lines + 1] = "catalog=" .. (catalog and "y" or "n") .. "/petId=" .. tostring(row.pet_id)
+      end
     else
       lines[#lines + 1] = "nearest=none"
     end

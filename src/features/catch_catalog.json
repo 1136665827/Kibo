@@ -225,6 +225,18 @@
       "available": true,
       "reason": "",
       "gate": "focus"
+    },
+    {
+      "id": "catch.skipAir",
+      "group": "Catch",
+      "label": "Skip airborne creatures",
+      "kind": "toggle",
+      "default": true,
+      "backend": "catch",
+      "key": "skipAir",
+      "available": true,
+      "reason": "",
+      "gate": "focus"
     }
   ]
 }
