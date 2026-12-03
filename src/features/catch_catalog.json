@@ -229,9 +229,9 @@
     {
       "id": "catch.skipAir",
       "group": "Catch",
-      "label": "Skip airborne creatures",
+      "label": "Skip airborne creatures (height diff > 12m)",
       "kind": "toggle",
-      "default": true,
+      "default": false,
       "backend": "catch",
       "key": "skipAir",
       "available": true,

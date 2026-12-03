@@ -511,7 +511,7 @@ void Application::Draw() {
                 const auto ballId = integer_value(catching, "ball");
                 const auto ballCount = integer_value(catching, "ballCount");
                 const auto pointCount = integer_value(catching, "points");
-                const auto pointsAge = integer_value(catching, "pointsAge");
+                const auto pointsAge = catching.value("pointsAge", 0.0);
                 const auto pointsError = catching.value("pointsError", std::string());
                 const auto statusText = catching.value("status", std::string());
                 const auto failureText = catching.value("error", std::string());
@@ -525,13 +525,13 @@ void Application::Draw() {
                     } else {
                         char summary[256]{};
                         std::snprintf(summary, sizeof(summary),
-                            "星结道具 %lld（%s）· 持有 %lld · 全图奇波点位 %lld · 采样 %lld 秒前",
+                            "星结道具 %lld（%s）· 持有 %lld · 全图奇波点位 %lld · 采样 %.1f 秒前",
                             static_cast<long long>(ballId),
                             catching.value("ballSource", std::string()) == "manual" ? "手动" :
                             catching.value("ballSource", std::string()) == "current" ? "游戏当前" :
                             catching.value("ballSource", std::string()) == "registry" ? "注册表上次" : "未取得",
                             static_cast<long long>(ballCount),
-                            static_cast<long long>(pointCount), static_cast<long long>(pointsAge));
+                            static_cast<long long>(pointCount), pointsAge);
                         menu::SmallText(summary, menu::secondary);
                         char phase[192]{};
                         std::snprintf(phase, sizeof(phase), "阶段 %s · 模式 %s · 贴地传送%s",
@@ -595,6 +595,17 @@ void Application::Draw() {
                         }
                     }
                     if (!statusText.empty()) menu::SmallText(statusText.c_str(), catchEnabled ? menu::cyan : menu::muted);
+                    if (catchReady && catching.contains("stats") && catching["stats"].is_object()) {
+                        const auto& stats = catching["stats"];
+                        const auto last = stats.value("last", std::string());
+                        char line[320]{};
+                        std::snprintf(line, sizeof(line), "捕捉：尝试 %lld · 成功 %lld · 失败 %lld%s%s",
+                            static_cast<long long>(integer_value(stats, "attempt")),
+                            static_cast<long long>(integer_value(stats, "ok")),
+                            static_cast<long long>(integer_value(stats, "fail")),
+                            last.empty() ? "" : " · 最近失败：", last.c_str());
+                        menu::SmallText(line, integer_value(stats, "fail") > 0 ? menu::amber : menu::muted);
+                    }
                     if (pointCount == 0 && !pointsError.empty()) {
                         const std::string text = "全图点位为空：" + pointsError;
                         menu::SmallText(text.c_str(), menu::amber);
@@ -688,7 +699,11 @@ void Application::Draw() {
                                         static_cast<long long>(integer_value(row, "entityId")));
                                 }
                             }
-                            else { ImGui::SameLine(); menu::SmallText("图鉴未知", menu::muted); }
+                            else {
+                                char unknown[48]{};
+                                std::snprintf(unknown, sizeof(unknown), "已抓 ? / %d", dexLimit);
+                                ImGui::SameLine(); menu::SmallText(unknown, menu::muted);
+                            }
                             if (!catchable) { ImGui::SameLine(); menu::SmallText(boss ? "需打残" : "不可捕捉", menu::amber); }
                             if (row.contains("dist") && row["dist"].is_number()) {
                                 char span[40]{}; std::snprintf(span, sizeof(span), "%.0f m", row["dist"].get<double>());

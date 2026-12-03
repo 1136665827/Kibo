@@ -46,7 +46,7 @@ struct State {
     int ball_override{};   // >0 时强制使用该星结道具 ID，0 = 自动
     double tp_delay{1.5};  // 瞬移后等待 / 两次瞬移的最小间隔（秒）
     double cap_delay{3.0}; // 两次捕捉之间的间隔（秒）
-    bool skip_air{true};   // 跳过高度差过大的空中奇波
+    bool skip_air{false};   // 跳过高度差过大的空中奇波
 
     std::vector<std::string> targets;
     std::string targets_text;
@@ -184,8 +184,8 @@ bool Goto(double x, double y, double z, std::string& error) {
         return false;
     }
     if (world_map::Pending()) { error.clear(); return false; }
-    // has_height=false：以 (x,y,z) 为起点向下采样地面，避免落到空中奇波的高度。
-    if (!world_map::GroundTeleport(x, y, z, false, 200, error)) return false;
+    // 与大世界收集页完全一致的传送路径：信任点位自带高度（has_height=true）。
+    if (!world_map::GroundTeleport(x, y, z, true, 200, error)) return false;
     self.goto_pending = true;
     self.arrived = false;
     self.goto_x = x;
@@ -509,8 +509,14 @@ void Tick() {
         const auto now = GetTickCount64();
         if (!self.enabled) {
             self.arrived = false;
-            // 关闭状态也低频采样，界面上的“点位 N”才是真实数据状态而不是“没跑过”。
-            RefreshPoints(4000);
+            // 关闭状态也把上下文推给 Lua（球兜底 / 世界 ID），并低频采样点位，
+            // 这样界面上的“点位 N”“星结道具”反映的是真实数据状态。
+            std::string ignored;
+            char context[160]{};
+            std::snprintf(context, sizeof(context), "return __kibo_capture.setContext(%d,%d,%d)",
+                RegistryBallId(), self.ball_override, self.world_id);
+            Evaluate(context, ignored);
+            RefreshPoints(1000);
             return;
         }
         if (now < self.next_retry) return;
@@ -524,7 +530,7 @@ void Tick() {
         // "A ground teleport is already pending"。
         if (self.goto_pending || world_map::Pending()) { self.phase = "travel"; return; }
 
-        RefreshPoints(60000);
+        RefreshPoints(500);
 
         // 点位为空时自动补扫：0 条点位通常意味着刚进图 / 换图，或还没触发过服务端雷达。
         if (self.point_count == 0 && !self.goto_pending) {
@@ -682,7 +688,7 @@ std::string SnapshotJson() {
         document["skipAir"] = self.skip_air;
         document["pointsError"] = self.points_error;
         document["pointsTotal"] = self.point_total;
-        document["pointsAge"] = self.points_at ? (now - self.points_at) / 1000 : 0;
+        document["pointsAge"] = self.points_at ? static_cast<double>(now - self.points_at) / 1000.0 : 0.0;
         Json wanted = Json::array();
         for (const auto& name : self.targets) wanted.push_back(name);
         document["wanted"] = std::move(wanted);

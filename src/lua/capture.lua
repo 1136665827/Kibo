@@ -4,6 +4,14 @@
 --   * 所有失败都有中文原因，不静默成功；
 --   * 状态机由 C++ 每 200ms 驱动一次，本模块不注册定时器、不阻塞主线程。
 local function G(k) return rawget(_G, k) end
+-- 游戏的 store 大多是元表懒加载的，rawget 取不到时才走一次普通的 _G 访问。
+local function GG(k)
+  local value = rawget(_G, k)
+  if value ~= nil then return value end
+  local ok, lazy = pcall(function() return _G[k] end)
+  if ok then return lazy end
+  return nil
+end
 
 local S = G("__kibo_capture")
 if type(S) ~= "table" or S.ver ~= 1 then
@@ -15,6 +23,7 @@ S.visited = S.visited or {}
 S.log = S.log or {}
 S.cooldown = S.cooldown or {}
 S.history = S.history or {}
+S.stats = S.stats or {attempt = 0, ok = 0, fail = 0, last = ""}
 
 local ELEMENT_ID = 705283724          -- 与 aura 相同的技能元素（真实倍率）
 local ARRIVE_RADIUS = 6.0             -- 到达判定
@@ -84,6 +93,24 @@ local function bigWorld() return CS.Lens.Gameplay.Modules.BigWorld end
 local function entityManager() return bigWorld().EntityManager end
 local function catchManager() return world().PetCatchManagerMgr end
 
+-- 不同客户端 CanMonsterBeCatch 的参数个数不同（1 参 / 2 参 / 3 参），
+-- 这里逐个尝试，任何一个返回布尔就采用。
+local function tryCatchable(handle, hero)
+  local mgr = catchManager()
+  if not mgr or not handle then return false end
+  local attempts = {
+    function() return mgr:CanMonsterBeCatch(handle, hero) end,
+    function() return mgr:CanMonsterBeCatch(handle) end,
+    function() return mgr:CanMonsterBeCatch(handle, hero, true) end,
+    function() return mgr:CanMonsterBeCatch(handle, hero, false) end,
+  }
+  for _, call in ipairs(attempts) do
+    local ok, value = pcall(call)
+    if ok and type(value) == "boolean" then return value end
+  end
+  return false
+end
+
 local function kinds()
   local k = bigWorld().EEntityType
   return k
@@ -117,6 +144,13 @@ local function distance(a, b)
   return math.sqrt(dx * dx + dy * dy + dz * dz)
 end
 
+-- 传送/筛选用水平距离：点位常在地面标记，怪可能在半空，3D 距离会误杀
+local function distanceXZ(a, b)
+  if not a or not b then return math.huge end
+  local dx, dz = a.x - b.x, a.z - b.z
+  return math.sqrt(dx * dx + dz * dz)
+end
+
 -- 名称解析：与 AF/Elaina 相同的四级回退 -------------------------------
 local function monsterName(d)
   local name, source
@@ -140,8 +174,19 @@ local function monsterName(d)
 end
 
 local function isMonsterData(d)
-  local k = kinds()
-  return d.entityType == k.Monster or d.entityType == k.KiBoMonster or d.entityType == k.KiBoBoss
+  local ok, k = pcall(kinds)
+  if ok and k then
+    local t = d.entityType
+    for _, field in ipairs({"Monster", "KiBoMonster", "KiBoBoss"}) do
+      local value = k[field]
+      if value ~= nil and t == value then return true end
+    end
+  end
+  -- 枚举不可用时退化：按枚举字符串或实体字段判断
+  local label = tostring(d.entityType or "")
+  if label:find("Monster", 1, true) then return true end
+  if d.aliveProperty ~= nil and d.configId ~= nil then return true end
+  return false
 end
 
 local function isBossData(d)
@@ -182,49 +227,7 @@ local function resolvePetId(d)
 end
 
 -- 图鉴 / 捕捉次数：多来源探测，未知返回 nil ----------------------------
-local function storeFor(className)
-  local UI = CS.Lens.Gameplay.UI
-  local klass = UI[className]
-  if not klass then return nil end
-  local ok, store = pcall(function()
-    return xlua.get_generic_method(UI.StoreManager, "GetStore")(klass)()
-  end)
-  return ok and store or nil
-end
-
-local function storeApi()
-  for _, name in ipairs({"CatalogStore", "PetCatalogStore", "PetHandbookStore", "PetStore", "CollectionHandbookStore", "HandbookStore"}) do
-    local store = storeFor(name)
-    if store then return store, name end
-  end
-  return nil
-end
-
--- 游戏自己的 Lua store（部分客户端图鉴数据只在这里）
-local function luaStoreInfo(petId)
-  -- L_CatalogStore 是游戏里的「图鉴」store（含奇波图鉴）；其余为兼容旧命名。
-  for _, name in ipairs({"L_CatalogStore", "L_PetHandbookStore", "L_PetStore", "L_CollectionHandbookStore", "L_HandbookStore"}) do
-    local store = G(name)
-    if store then
-      local info
-      pcall(function()
-        local data = store.data or store.m_data
-        if data and data[petId] then info = data[petId] end
-      end)
-      if not info then
-        for _, method in ipairs({"GetPetCatalogInfo", "getPetCatalogInfo", "GetCatalogInfo", "getCatalogInfo",
-                                 "getPetInfo", "GetPetInfo", "getInfo", "GetInfo", "getHandbookInfo"}) do
-          pcall(function() info = store[method](store, petId) end)
-          if info then break end
-        end
-      end
-      local v = infoCount(info)
-      if v then return v, name end
-    end
-  end
-  return nil
-end
-
+-- infoCount 必须先定义：luaStoreInfo/dexCount 都在它之后使用
 local function infoCount(info)
   if info == nil then return nil end
   if type(info) == "number" then return tonumber(info) end
@@ -254,6 +257,77 @@ local function infoCount(info)
   return nil
 end
 
+
+-- 图鉴计数：L_CatalogStore 是懒加载 store，data 可能是属性/方法/不同键名，
+-- 这里逐层尝试，命中即返回（探测里见过 data.petCatalogMap[500097]=3）。
+local function catalogMapCount(petId)
+  if not petId or petId <= 0 then return nil end
+  local store = GG("L_CatalogStore")
+  if not store then return nil end
+  local data
+  pcall(function() data = store.data end)
+  if data == nil then pcall(function() data = store.m_data end) end
+  if data == nil then pcall(function() data = store:getData() end) end
+  if data == nil then return nil end
+  for _, field in ipairs({"petCatalogMap", "petCatalog", "catalogMap", "petMap"}) do
+    local map
+    pcall(function() map = data[field] end)
+    if map then
+      local value
+      pcall(function() value = map[petId] end)
+      if value == nil then pcall(function() value = map:get(petId) end) end
+      if value == nil then pcall(function() value = map:get_Item(petId) end) end
+      if value == nil then pcall(function() value = map[tostring(petId)] end) end
+      value = tonumber(value)
+      if value then return value, "catalogMap" end
+    end
+  end
+  return nil
+end
+
+local function storeFor(className)
+  local UI = CS.Lens.Gameplay.UI
+  local klass = UI[className]
+  if not klass then return nil end
+  local ok, store = pcall(function()
+    return xlua.get_generic_method(UI.StoreManager, "GetStore")(klass)()
+  end)
+  return ok and store or nil
+end
+
+local function storeApi()
+  for _, name in ipairs({"CatalogStore", "PetCatalogStore", "PetHandbookStore", "PetStore", "CollectionHandbookStore", "HandbookStore"}) do
+    local store = storeFor(name)
+    if store then return store, name end
+  end
+  return nil
+end
+
+-- 游戏自己的 Lua store（部分客户端图鉴数据只在这里）
+local function luaStoreInfo(petId)
+  -- L_CatalogStore 是游戏里的「图鉴」store（含奇波图鉴）；其余为兼容旧命名。
+  for _, name in ipairs({"L_CatalogStore", "L_PetHandbookStore", "L_PetStore", "L_CollectionHandbookStore", "L_HandbookStore"}) do
+    local store = GG(name)
+    if store then
+      local info
+      pcall(function()
+        local data = store.data or store.m_data
+        if data and data[petId] then info = data[petId] end
+      end)
+      if not info then
+        for _, method in ipairs({"GetPetCatalogInfo", "getPetCatalogInfo", "GetCatalogInfo", "getCatalogInfo",
+                                 "getPetInfo", "GetPetInfo", "getInfo", "GetInfo", "getHandbookInfo"}) do
+          pcall(function() info = store[method](store, petId) end)
+          if info then break end
+        end
+      end
+      local v = infoCount(info)
+      if v then return v, name end
+    end
+  end
+  return nil
+end
+
 -- 返回 count, source；count 为 nil 表示无法判定。结果按 petId 缓存 60 秒。
 local function dexCount(petId, handle)
   local key = petId and petId > 0 and ("p" .. tostring(petId)) or nil
@@ -263,9 +337,10 @@ local function dexCount(petId, handle)
   if cached and t < cached.at then return cached.value, cached.source end
   local value, source
   if petId and petId > 0 then
-    value, source = luaStoreInfo(petId)
+    value, source = catalogMapCount(petId)
+    if not value then value, source = luaStoreInfo(petId) end
     if value then
-      if key then S.dexCache = S.dexCache or {}; S.dexCache[key] = {value = value, at = t + 60, source = source} end
+      if key then S.dexCache = S.dexCache or {}; S.dexCache[key] = {value = value, at = t + 10, source = source} end
       return value, source
     end
     local store = storeApi()
@@ -290,16 +365,17 @@ local function dexCount(petId, handle)
   end
   if key and value ~= nil then
     S.dexCache = S.dexCache or {}
-    S.dexCache[key] = {value = value, at = t + 60, source = source}
+    S.dexCache[key] = {value = value, at = t + 10, source = source}
   end
   return value, source or "unknown"
 end
 
 -- 目标扫描 ---------------------------------------------------------------
 
-local function rowFromHandle(handle, origin)
+local function rowFromHandle(handle, origin, trusted)
   local e, d = entityOf(handle)
-  if not e or not d or not isMonsterData(d) then return nil end
+  if not e or not d then return nil end
+  if not trusted and not isMonsterData(d) then return nil end
   local id = tonumber(d.entityId)
   if not id or id <= 0 then return nil end
   local p = d:GetPosition()
@@ -307,11 +383,7 @@ local function rowFromHandle(handle, origin)
   local pos = {x = tonumber(p.x) or 0, y = tonumber(p.y) or 0, z = tonumber(p.z) or 0}
   local name, source, known = monsterName(d)
   local petId = resolvePetId(d)
-  local catchable = false
-  pcall(function()
-    local mgr = catchManager()
-    catchable = mgr and mgr:CanMonsterBeCatch(handle, entityManager().ControllingHeroEntity) == true
-  end)
+  local catchable = tryCatchable(handle, entityManager().ControllingHeroEntity)
   local boss = isBossData(d)
   -- 只有可捕捉（或需要打残的 BOSS）才查图鉴次数，避免每轮对全部实体做反射。
   local count, countSource
@@ -345,15 +417,19 @@ local function scanNear(radius)
   if not origin then return {}, "尚未进入大世界" end
   local em = entityManager()
   local list = nil
+  local trusted = false
   pcall(function() list = em.GetAllMonsters() end)
-  if not list then pcall(function() list = em.GetAllEntities() end) end
+  if list then trusted = true else pcall(function() list = em.GetAllEntities() end) end
   if not list then return {}, "实体表不可用" end
   local count = tonumber(list.Count) or 0
   local rows = {}
   for i = 0, count - 1 do
     pcall(function()
-      local row = rowFromHandle(list[i], origin)
-      if row and row.distance <= radius then rows[#rows + 1] = row end
+      local row = rowFromHandle(list[i], origin, trusted)
+      if row then
+        row.distance = distance(origin, row)
+        if row.distance <= radius then rows[#rows + 1] = row end
+      end
     end)
   end
   table.sort(rows, function(a, b) return a.distance < b.distance end)
@@ -411,7 +487,9 @@ end
 
 -- 最近且未访问的点位；wanted 为空表示任意奇波。
 local function pickPoint(wanted, origin)
-  local best, bestDistance
+  local liveBest, liveDistance
+  local staticBest, staticDistance
+  local liveCount, staticCount = 0, 0
   for _, row in ipairs(S.points or {}) do
     if not S.visited[pointKey(row)] then
       local match = (#wanted == 0)
@@ -422,13 +500,19 @@ local function pickPoint(wanted, origin)
       end
       if match then
         row.distance = distance(origin, row)
-        if not bestDistance or row.distance < bestDistance then
-          best, bestDistance = row, row.distance
+        local isLive = (row.source == "live_entity") or (tonumber(row.object_id) or 0) < 0
+        if isLive then
+          liveCount = liveCount + 1
+          if not liveDistance or row.distance < liveDistance then liveBest, liveDistance = row, row.distance end
+        else
+          staticCount = staticCount + 1
+          if not staticDistance or row.distance < staticDistance then staticBest, staticDistance = row, row.distance end
         end
       end
     end
   end
-  return best
+  S.pointStats = {live = liveCount, placed = staticCount}
+  return liveBest or staticBest
 end
 
 -- 打残：复用真实伤害元素（BOSS 只能打残，不能捕捉） -------------------
@@ -550,14 +634,18 @@ local function itemName(id)
   end)
   if not name then
     pcall(function()
-      local tpl = L_GameTpl and L_GameTpl:getItemTpl()
-      local row = tpl and tpl:getTplById(id)
-      if row then name = langText(tpl:getName(row)) end
+      local game = GG("L_GameTpl")
+      if not game then return end
+      local tpl = game.getItemTpl and game:getItemTpl() or nil
+      local row = tpl and tpl.getTplById and tpl:getTplById(id) or nil
+      if row then name = langText(tpl.getName and tpl:getName(row) or row.name) end
+      if not name and game.getItemTplById then name = langText(game:getItemTplById(id)) end
+      if not name and game.getItemName then name = langText(game:getItemName(id)) end
     end)
   end
   if not name then
     pcall(function()
-      local bagStore = G("L_BagStore")
+      local bagStore = GG("L_BagStore")
       if bagStore and bagStore.getItemConfig then
         local cfg = bagStore:getItemConfig(id)
         if cfg then name = langText(cfg.name) end
@@ -638,7 +726,7 @@ local function captureState()
 end
 
 local function netApi()
-  local L = G("L_Net")
+  local L = GG("L_Net")
   if L and L.sendMessage then return L end
   return nil
 end
@@ -685,9 +773,9 @@ local function beginCapture(row, waitSeconds)
   end
   local petStore = G("L_PetStore")
   if petStore and petStore.checkPetBoxCanAdd then
-    local canAdd = false
+    local canAdd = true
     pcall(function() canAdd = petStore:checkPetBoxCanAdd() == true end)
-    if not canAdd then return false, "奇波仓库已满" end
+    if not canAdd then note("奇波仓库可能已满，仍尝试提交") end
   end
   local uuid = tonumber(row.uuid)
   if not uuid or math.type(uuid) ~= "integer" or tostring(uuid) ~= row.uuid then
@@ -701,6 +789,8 @@ local function beginCapture(row, waitSeconds)
     if active then pcall(function() rt:Exit(false) end) end
   end
 
+  S.stats = S.stats or {attempt = 0, ok = 0, fail = 0, last = ""}
+  S.stats.attempt = (S.stats.attempt or 0) + 1
   cap.stage = "card"
   cap.uuid = uuid
   cap.ball = ball
@@ -896,6 +986,7 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
       return "busy|星结协议：" .. tostring(cap.stage)
     end
     if cap.stage == "failed" then
+      S.dexCache = {}
       local why = cap.error or "星结失败"
       S.capture_after = now() + (S.capDelay or 0)
       if cap.uuid then S.cooldown[tostring(cap.uuid)] = now() + 10 end
@@ -908,14 +999,18 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
       local success = cap.success
       local why = cap.error
       if cap.uuid then S.cooldown[tostring(cap.uuid)] = now() + (success and 3 or 10) end
-      -- 成功后立刻失效图鉴缓存，下一轮按服务器最新次数判断。
-      if success and cap.row and tonumber(cap.row.pet_id) and tonumber(cap.row.pet_id) > 0 then
-        S.dexCache = S.dexCache or {}
-        S.dexCache["p" .. tostring(cap.row.pet_id)] = nil
-      end
+      -- 无论成功失败都清空图鉴缓存：下一次扫描改用服务器最新次数，
+      -- 否则列表会停留在旧值（之前 TTL 60 秒，看起来像“不刷新”）。
+      S.dexCache = {}
       cap.stage = "idle"
       phaseReset()
-      if success then return "idle|星结成功" end
+      S.stats = S.stats or {attempt = 0, ok = 0, fail = 0, last = ""}
+      if success then
+        S.stats.ok = (S.stats.ok or 0) + 1
+        return "idle|星结成功"
+      end
+      S.stats.fail = (S.stats.fail or 0) + 1
+      S.stats.last = clean(why or "星结未成功")
       return "ERR|" .. clean(why or "星结未成功")
     end
 
@@ -929,6 +1024,8 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
 
     -- 到达后实体 id 可能已变化：丢弃旧目标重新选择。
     if arrived then
+      -- 传送结束（成功或超时）都把这个点位记为已访问，避免在同一处反复传送。
+      if S.target and S.target.object_id then S.visited[pointKey(S.target)] = true end
       S.target = nil
       S.phase = "idle"
       S.weakenHits = 0
@@ -947,10 +1044,7 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
         S.target = nil
         S.phase = "idle"
       else
-        local mgr = catchManager()
-        local catchable = false
-        pcall(function() catchable = mgr:CanMonsterBeCatch(h, me) == true end)
-        if catchable then
+        if tryCatchable(h, me) then
           S.phase = "acquire"
         else
           local pct = hpPercent(d, CS.Lens.Gameplay.Utility.MyFloatUtility)
@@ -990,7 +1084,7 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
         if not row then
           if #(S.points or {}) > 0 and now() >= (S.rescan_at or 0) then
             S.visited = {}
-            S.rescan_at = now() + 20
+            S.rescan_at = now() + 5
             return string.format("rescan|目标点位已走完（上一轮 %d 个），重新扫描全图", #(S.points or {}))
           end
           return string.format("idle|全图没有待处理的奇波点位（点位 %d 个）", #(S.points or {}))
@@ -1035,6 +1129,17 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
     local row = S.target
     if not row then return "idle" end
     if not row.uuid or row.object_id then
+      -- 点位来自已加载活体（id<0 = -entityId）时直接定位，避免再依赖一次实体扫描。
+      if row.object_id and row.object_id < 0 then
+        local direct = em.GetEntity(-row.object_id)
+        local live = direct and rowFromHandle(direct, origin, true)
+        if live and live.catchable ~= false then
+          S.target = live
+          S.visited[pointKey(row)] = true
+          row = live
+        end
+      end
+      if not row.uuid or row.object_id then
       local rows = scanNear(radius + 40)
       local match
       if #nameList > 0 then
@@ -1068,6 +1173,7 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
       S.target = match
       S.visited[pointKey(row)] = true
       row = match
+      end
     end
     local h = em.GetEntity(row.entity_id)
     local _, d = entityOf(h)
@@ -1076,9 +1182,7 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
       S.phase = "idle"
       return "idle|目标实体已变化，重新搜索"
     end
-    local mgr = catchManager()
-    local catchable = false
-    pcall(function() catchable = mgr:CanMonsterBeCatch(h, me) == true end)
+    local catchable = tryCatchable(h, me)
     if not catchable and row.boss then
       if weaken then
         S.phase = "weaken"
@@ -1158,10 +1262,12 @@ function S.snapshot()
       if bag then pcall(function() ballCount = tonumber(bag:getItemNumByItemId(ball)) or 0 end) end
     end
     return string.format(
-      '{"ready":true,"phase":%s,"mode":%s,"ball":%d,"ballCount":%d,"ballSource":%s,"balls":[%s],"target":%s,"history":[%s],"capStage":%s,"capError":%s,"scanError":%s,"targets":[%s],"near":[%s],"log":[%s]}',
+      '{"ready":true,"phase":%s,"mode":%s,"ball":%d,"ballCount":%d,"ballSource":%s,"balls":[%s],"target":%s,"history":[%s],"stats":{"attempt":%d,"ok":%d,"fail":%d,"last":%s},"capStage":%s,"capError":%s,"scanError":%s,"targets":[%s],"near":[%s],"log":[%s]}',
       jsonString(S.phase or "idle"), jsonString(S.mode or "near"),
       ball, ballCount, jsonString(ballSource or ""),
       table.concat(ballRows, ","), targetJson, table.concat(history, ","),
+      tonumber(S.stats and S.stats.attempt) or 0, tonumber(S.stats and S.stats.ok) or 0,
+      tonumber(S.stats and S.stats.fail) or 0, jsonString((S.stats and S.stats.last) or ""),
       jsonString(cap.stage or "idle"), jsonString(cap.error or ""),
       jsonString(err or ""),
       table.concat(wanted, ","), table.concat(near, ","), table.concat(logs, ","))
@@ -1174,9 +1280,19 @@ end
 function S.probe()
   local okAll, ret = pcall(function()
     local lines = {}
-    for _, name in ipairs({"L_CatalogStore", "L_PetHandbookStore", "L_PetStore", "L_CollectionHandbookStore", "L_HandbookStore", "L_BagStore"}) do
-      lines[#lines + 1] = name .. "=" .. (G(name) and "y" or "n")
+    for _, name in ipairs({"L_CatalogStore", "L_PetHandbookStore", "L_PetStore", "L_CollectionHandbookStore", "L_HandbookStore", "L_BagStore", "L_GameTpl", "L_Net"}) do
+      local raw = G(name) and "y" or "n"
+      local lazy = raw == "y" and "y" or (GG(name) and "y" or "n")
+      lines[#lines + 1] = name .. "=" .. raw .. "/" .. lazy
     end
+    local known = {}
+    pcall(function()
+      for key in pairs(_G) do
+        if type(key) == "string" and key:sub(1, 2) == "L_" and #known < 24 then known[#known + 1] = key end
+      end
+    end)
+    table.sort(known)
+    lines[#lines + 1] = "globals=" .. table.concat(known, ",")
     local mgr = catchManager()
     lines[#lines + 1] = "mgr=" .. (mgr and "y" or "n")
     if mgr then
@@ -1184,6 +1300,17 @@ function S.probe()
         local ok, fn = pcall(function() return mgr[m] end)
         lines[#lines + 1] = m .. "=" .. ((ok and fn ~= nil) and "y" or "n")
       end
+    end
+    if mgr then
+      local arity = {}
+      pcall(function()
+        local methods = mgr:GetType():GetMethods(60)
+        for i = 0, methods.Length - 1 do
+          local m = methods[i]
+          if tostring(m.Name) == "CanMonsterBeCatch" then arity[#arity + 1] = tostring(m:GetParameters().Length) end
+        end
+      end)
+      lines[#lines + 1] = "CanMonsterBeCatch.arity=" .. table.concat(arity, "/")
     end
     local store, storeName = storeApi()
     lines[#lines + 1] = "store=" .. tostring(storeName or "none")
@@ -1193,12 +1320,12 @@ function S.probe()
       local row = rows[1]
       lines[#lines + 1] = string.format("nearest=%s petId=%s dex=%s src=%s",
         tostring(row.name), tostring(row.pet_id), tostring(row.dex), tostring(row.dex_source))
-      local catalog = G("L_CatalogStore")
+      local catalog = GG("L_PetStore")
       if catalog and row.pet_id and row.pet_id > 0 then
         local info
         pcall(function()
-          if catalog.GetPetCatalogInfo then info = catalog:GetPetCatalogInfo(row.pet_id) end
-          if not info and catalog.getPetCatalogInfo then info = catalog:getPetCatalogInfo(row.pet_id) end
+          if catalog.getPetCatalogInfo then info = catalog:getPetCatalogInfo(row.pet_id) end
+          if not info and catalog.GetPetCatalogInfo then info = catalog:GetPetCatalogInfo(row.pet_id) end
         end)
         if info then
           local parts = {}
@@ -1217,12 +1344,59 @@ function S.probe()
     else
       lines[#lines + 1] = "nearest=none"
     end
+    -- store 形状探测：键名 + 关键方法是否存在 + data 首项字段
+    for _, storeName in ipairs({"L_CatalogStore", "L_PetStore"}) do
+      local store = GG(storeName)
+      if store then
+        local keys = {}
+        pcall(function()
+          for key in pairs(store) do
+            if #keys < 8 then keys[#keys + 1] = tostring(key) end
+          end
+        end)
+        lines[#lines + 1] = storeName .. "Keys=" .. table.concat(keys, ",")
+        for _, method in ipairs({"GetPetCatalogInfo", "getPetCatalogInfo", "GetCatalogInfo", "getInfo", "GetInfo"}) do
+          local ok, fn = pcall(function() return store[method] end)
+          lines[#lines + 1] = storeName .. "." .. method .. "=" .. ((ok and fn ~= nil) and "y" or "n")
+        end
+        local data = store.data
+        if data == nil then pcall(function() data = store:getData() end) end
+        if data then
+          local dataKeys = {}
+          pcall(function() for k in pairs(data) do if #dataKeys < 8 then dataKeys[#dataKeys + 1] = tostring(k) end end end)
+          lines[#lines + 1] = storeName .. ".dataKeys=" .. table.concat(dataKeys, ",")
+          local dumped = 0
+          pcall(function()
+            for key, value in pairs(data) do
+              if dumped >= 1 then break end
+              local fields = {}
+              pcall(function()
+                for field, fieldValue in pairs(value) do
+                  if #fields < 10 then fields[#fields + 1] = tostring(field) .. "=" .. tostring(fieldValue) end
+                end
+              end)
+              lines[#lines + 1] = string.format("%s.data[%s]=%s", storeName, tostring(key), table.concat(fields, ","))
+              dumped = dumped + 1
+            end
+          end)
+        end
+      end
+    end
     local text = table.concat(lines, " ")
     note("探测：" .. text)
     return "ok|" .. text
   end)
   if okAll then return ret end
   return "ERR|" .. clean(ret)
+end
+
+-- 关闭状态也允许 C++ 推送上下文（球兜底 / 手动球 / 世界 ID）
+function S.setContext(ballFallback, ballOverride, world)
+  S.ballFallback = tonumber(ballFallback) or 0
+  S.ballOverride = tonumber(ballOverride) or 0
+  local worldNow = tonumber(world) or 0
+  if worldNow > 0 then S.world = worldNow end
+  return "ok"
 end
 
 function S.stop()
