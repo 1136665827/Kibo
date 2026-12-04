@@ -1318,7 +1318,16 @@ void Application::OnGameFrame() {
         // Win32 still owns/routes the title-screen menu. Only an active world
         // needs the managed player/camera input hooks; closed mode also restores
         // any hooks' saved state when a previously active world exits.
-        if (menu_input::Tick(state.api, gameplay_active && menu_owns_input, menu_input_error))
+        // End 键完整复位：关捕捉、取消在途传送、还原输入、隐藏菜单
+    if (menu_input::ConsumeFullReset()) {
+        std::string ignored;
+        capture::Set("enabled", 0.0, ignored);
+        capture::Stop(ignored);
+        world_map::CancelTransfer(ignored);
+        if (state.renderer) state.renderer->SetMenuVisible(false);
+        state.last_error = "紧急复位：已关闭捕捉、取消传送并还原输入";
+    }
+    if (menu_input::Tick(state.api, gameplay_active && menu_owns_input, menu_input_error))
             state.ClearInitializationError(state.menu_input_error);
         else state.InitializationError(state.menu_input_error,
             "Menu input guard: " + (menu_input_error.empty() ? std::string("Bindings are not ready") : menu_input_error));
