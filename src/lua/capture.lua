@@ -219,13 +219,8 @@ local function entityBlocked(row)
   if not row or not row.uuid then return false end
   local key = "e" .. tostring(row.uuid)
   if S.visited[key] then return true end
-  if S.skipSpecial and row.special and row.special == row.special then
-    local bit = SPECIAL_BITS[row.special]
-    if bit then
-      local selected = (not S.specialMask or S.specialMask <= 0)
-                       or ((S.specialMask % (2 ^ bit)) >= (2 ^ (bit - 1)))
-      if selected then return true end   -- 只记录的特殊个体：既不当捕捉目标也不当秒杀目标
-    end
+  if S.skipSpecial and S.skipMarks and S.skipMarks[key] then
+    return true   -- 本会话被“只记录”标记过的特殊个体：不抓、不杀、不传送
   end
   if S.tpDone and S.tpDone[key] and (row.distance or 0) > ARRIVE_RADIUS then return true end
   return false
@@ -661,7 +656,10 @@ local function scanNear(radius)
     for _, row in ipairs(rows) do
       if specialSkipped(row) then
         recordManual(row)
-        if row.uuid then S.visited["e" .. tostring(row.uuid)] = true end
+        if row.uuid then
+          S.skipMarks = S.skipMarks or {}
+          S.skipMarks["e" .. tostring(row.uuid)] = true
+        end
       end
     end
   end
@@ -1429,6 +1427,7 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
     S.killOthers = flag(killOthers)
     S.killSkipUnfilled = (killSkipUnfilled == nil) or flag(killSkipUnfilled)
     S.skipSpecial = flag(skipSpecial)
+    if not S.skipSpecial then S.skipMarks = {} end   -- 关闭后立刻恢复正常抓取
     S.specialMask = tonumber(specialMask) or 0
     S.killHits = math.max(1, math.min(10, tonumber(killHits) or 3))
     S.killRadius = math.max(5, math.min(60, tonumber(killRadius) or 20))
@@ -2018,7 +2017,8 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
     end
     if specialSkipped(row) then
       recordManual(row)
-      S.visited["e" .. tostring(row.uuid)] = true
+      S.skipMarks = S.skipMarks or {}
+      S.skipMarks["e" .. tostring(row.uuid)] = true
       S.target = nil
       S.phase = "idle"
       return string.format("idle|特殊个体仅记录（%s【%s】）", tostring(row.name or ""), tostring(row.special or ""))
